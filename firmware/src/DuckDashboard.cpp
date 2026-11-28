@@ -121,32 +121,27 @@ void drawDrivingDuck(lgfx::LGFXBase& out, uint32_t now, int idlePose, const char
     const auto ink = color(out, Ink);
     const auto paint = color(out, Blue);
     const auto highlight = color(out, 9);
-    out.fillEllipse(59, 88, 29, 4, color(out, 0));
+    out.fillEllipse(59, 88, 26, 4, color(out, 0));
 
     // Open cabin behind the existing seated sprite.
-    out.fillRect(x + 8, y + 1, 4, 16, ink);
-    out.fillRect(x + 46, y + 1, 4, 16, ink);
-    out.fillRect(x + 12, y + 4, 34, 11, color(out, Paper));
     out.fillRect(x + 12, y + 12, 34, 4, highlight);
     drawDuck(out, 28 + shakeX[phase], 29 + shakeY[phase], idlePose, face);
 
     // Front view with square fenders, round lamps and seven grille slots.
-    out.fillRect(x + 1, y + 8, 10, 6, ink);
-    out.fillRect(x + 47, y + 8, 10, 6, ink);
-    out.fillRect(x + 2, y + 22, 11, 13, ink);
-    out.fillRect(x + 45, y + 22, 11, 13, ink);
+    out.fillRect(x + 7, y + 24, 9, 11, ink);
+    out.fillRect(x + 42, y + 24, 9, 11, ink);
     out.fillRect(x + 7, y + 13, 44, 15, ink);
     out.fillRect(x + 10, y + 15, 38, 4, highlight);
-    out.fillRect(x + 1, y + 19, 56, 12, ink);
-    out.fillRect(x + 3, y + 20, 52, 8, paint);
+    out.fillRect(x + 4, y + 20, 50, 10, ink);
+    out.fillRect(x + 6, y + 21, 46, 6, paint);
     out.fillRect(x + 18, y + 19, 22, 10, highlight);
     for (int slot = 0; slot < 7; ++slot) out.fillRect(x + 19 + 3 * slot, y + 21, 2, 6, ink);
-    for (int lamp : {11, 46}) {
-        out.fillCircle(x + lamp, y + 23, 4, ink);
-        out.fillCircle(x + lamp, y + 23, 3, color(out, 4));
-        out.drawPixel(x + lamp - 1, y + 22, color(out, 2));
+    for (int lamp : {12, 45}) {
+        out.fillCircle(x + lamp, y + 24, 3, ink);
+        out.fillCircle(x + lamp, y + 24, 2, color(out, 4));
+        out.drawPixel(x + lamp - 1, y + 23, color(out, 2));
     }
-    out.fillRect(x + 4, y + 29, 50, 4, ink);
+    out.fillRect(x + 5, y + 29, 48, 4, ink);
     out.fillRect(x + 22, y + 30, 14, 2, color(out, 3));
 }
 

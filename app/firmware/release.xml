@@ -1,2 +1,2 @@
 ﻿<?xml version="1.0" encoding="utf-8"?>
-<firmware version="1.1.1" target="cardputer-adv" origin="SHA-256 pinned release images" usbSha256="03da12b1b2fe330a031c96f079505b8fb0c08a73e5cbb76aeb9435c956a01ce0" appSha256="985e5d87fea45107152021ca2cc32d10f414bcc06e7db5d70c6edd08b62a21e5" />
+<firmware version="1.1.2" target="cardputer-adv" origin="SHA-256 pinned release images" usbSha256="abb4ce0f8a246205d0ed3d86c2f05151319d46d5767ce2b4075bd38744f22b86" appSha256="938e24bba4416d181cfbe4698b1b2131c09b4242ef0eb4210abcc3008de6d6d8" />
