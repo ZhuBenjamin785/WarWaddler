@@ -4,6 +4,18 @@ WarWaddler pairs a passive Wi-Fi and Bluetooth LE survey logger for the Cardpute
 
 [Download WarWaddler for Windows](https://github.com/ZhuBenjamin785/WarWaddler/releases/latest)
 
+## Run from a clone
+
+On Windows x64, clone the repository and open [`app/WarWaddler.exe`](app/WarWaddler.exe) in File Explorer, or run:
+
+```powershell
+git clone https://github.com/ZhuBenjamin785/WarWaddler.git
+cd WarWaddler
+.\app\WarWaddler.exe
+```
+
+The `app` folder includes the Windows app, standalone USB flasher, and both Cardputer ADV firmware images. Keep that folder together. You can also download the installer or portable ZIP from Releases.
+
 ## Try the Windows app
 
 1. Run `WarWaddler-Setup.exe` to install for your Windows account, or extract the entire portable ZIP to its own folder and run `WarWaddler.exe`. The release targets Windows 11 x64 and Windows 10 x64 version 22H2. It uses the .NET Framework that ships with those versions of Windows. The app opens the newest saved recording with readings from `%LOCALAPPDATA%\WarWaddler\Recordings`.
@@ -276,7 +288,7 @@ Copy the development tree to any writable folder. Keep `windows`, `firmware`, an
 powershell.exe -ExecutionPolicy Bypass -File .\windows\Release.ps1 -BuildFirmware -DownloadTools
 ```
 
-PlatformIO is required only when building the firmware from source. To package an existing verified pair, use `-FirmwareDirectory <folder>` in place of `-BuildFirmware`. The script checks both pinned SHA-256 hashes in `windows/ReleaseVersion.xml` and verifies that the merged USB image embeds the application image. The same version file supplies the app, firmware, and build tool versions. A new firmware build is validated and records its actual checksums in the packaged firmware manifest.
+PlatformIO is required only when building the firmware from source. To package the firmware already in the clone, omit `-BuildFirmware`. Use `-FirmwareDirectory <folder>` to choose another copy of the pinned pair. The script checks both pinned SHA-256 hashes in `windows/ReleaseVersion.xml` and verifies that the merged USB image embeds the application image. The same version file supplies the app, firmware, and build tool versions. A new firmware build is validated and records its actual checksums in the packaged firmware manifest.
 
 `-DownloadTools` retrieves checksum-pinned Espressif assets and extracts Inno Setup into the local build cache in portable mode. To use an existing Inno Setup compiler, pass `-InnoCompiler <path-to-ISCC.exe>`. `-ToolsDirectory <folder>` reuses a prepared build cache. `-PortableOnly` can produce a ZIP without an installer compiler. These tools are build inputs. The app ships with its resources and standalone flashing utility.
 

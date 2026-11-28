@@ -10,11 +10,11 @@ __pycache__/
 *.pyc
 
 # Local data and credentials
-/Recordings/
-/Intelligence/
-/MapCache/
-/Logs/
-/Settings.xml
+Recordings/
+Intelligence/
+MapCache/
+Logs/
+Settings.xml
 .env
 *.pfx
 *.pem

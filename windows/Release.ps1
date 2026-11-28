@@ -97,8 +97,16 @@ if ($BuildFirmware) {
     $FirmwareDirectory = $pioOutput
 }
 if (!$FirmwareDirectory) {
-    $pinnedRelease = Join-Path $project "dist/$appVersion/portable/firmware"
-    $FirmwareDirectory = if (Test-Path -LiteralPath $pinnedRelease) { $pinnedRelease } else { $pioOutput }
+    $candidates = @(
+        (Join-Path $project 'app/firmware'),
+        (Join-Path $project "dist/$appVersion/portable/firmware"),
+        $pioOutput
+    )
+    $FirmwareDirectory = $candidates | Where-Object {
+        (Test-Path -LiteralPath (Join-Path $_ 'WarWaddler-CardputerADV-usb.bin') -PathType Leaf) -and
+        (Test-Path -LiteralPath (Join-Path $_ 'WarWaddler-CardputerADV-app.bin') -PathType Leaf)
+    } | Select-Object -First 1
+    if (!$FirmwareDirectory) { $FirmwareDirectory = $pioOutput }
 }
 $usb = Join-Path $FirmwareDirectory 'WarWaddler-CardputerADV-usb.bin'
 $app = Join-Path $FirmwareDirectory 'WarWaddler-CardputerADV-app.bin'

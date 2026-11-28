@@ -1,0 +1,25 @@
+WarWaddler for Windows
+====================
+
+The application uses Windows system fonts and the .NET Framework supplied by supported Windows versions.
+The offline map grid, route styles, heatmaps, duck artwork, icon, and demo recording are part of WarWaddler.
+The optional streets layer displays OpenStreetMap tiles with on-screen attribution to OpenStreetMap contributors.
+See https://www.openstreetmap.org/copyright and https://operations.osmfoundation.org/policies/tiles/.
+
+Espressif esptool
+----------------
+The bundled esptool.exe is from the official Windows x64 esptool release.
+See tools/esptool for the vendor's README, GPL license, and corresponding upstream source archive.
+Releases and build specifications are available at https://github.com/espressif/esptool/releases.
+
+Cardputer ADV firmware
+----------------------
+The firmware folder includes the WarWaddler firmware sources and PlatformIO build configuration.
+PlatformIO resolves the Arduino ESP32 platform, M5Stack libraries, and TinyGPSPlus.
+Upstream source and license information:
+  https://github.com/platformio/platform-espressif32/tree/v6.9.0
+  https://github.com/espressif/arduino-esp32/tree/2.0.17
+  https://github.com/m5stack/M5Cardputer
+  https://github.com/m5stack/M5Unified
+  https://github.com/m5stack/M5GFX
+  https://github.com/mikalhart/TinyGPSPlus
