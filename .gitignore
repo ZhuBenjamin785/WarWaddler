@@ -1,0 +1,20 @@
+# Local builds and editor settings
+/dist/
+/*.exe
+.pio/
+.vscode/
+.vs/
+bin/
+obj/
+__pycache__/
+*.pyc
+
+# Local data and credentials
+/Recordings/
+/Intelligence/
+/MapCache/
+/Logs/
+/Settings.xml
+.env
+*.pfx
+*.pem

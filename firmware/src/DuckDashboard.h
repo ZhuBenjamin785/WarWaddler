@@ -1,0 +1,46 @@
+#pragma once
+
+#include <stdint.h>
+#include "ChargeMonitor.h"
+#include "Movement.h"
+
+class RouteTrack;
+class OperatingProfiles;
+class PerformanceEvaluator;
+namespace waddleBrain { class LiveLearning; class ShadowAdvisor; class AutonomousController; class BrainStorage; struct ContextKey; }
+struct TelemetrySnapshot;
+constexpr int brainManagementPage = 12;
+constexpr int brainPageCount = brainManagementPage + 1;
+
+struct Dashboard {
+    uint32_t now;
+    uint32_t wifi;
+    uint32_t bluetooth;
+    uint32_t scans;
+    int batteryPercent;
+    int satellites;
+    bool bleReady;
+    bool recording;
+    bool gpsFix;
+    bool gpsLost;
+    bool gpsData;
+    bool sdReady;
+    int32_t food;
+    uint32_t foodProgress;
+    const char* filename;
+    const char* status;
+    MovementMode movement;
+};
+
+void beginDashboard();
+uint8_t dashboardThemeCount();
+void setDashboardTheme(uint8_t theme);
+void drawDashboard(const Dashboard& state);
+void drawSettings(int selected, int batteryPercent, bool recording, const char* message);
+void drawCharging(const ChargeStatus& battery, uint32_t now);
+void drawRouteMap(const RouteTrack& route, bool recording, uint32_t elapsedSeconds, int speedTenths);
+void drawBrain(const TelemetrySnapshot& state, uint8_t page, int32_t food,
+               const OperatingProfiles& profiles, uint32_t now, bool profileSaved,
+               const PerformanceEvaluator& evaluation, const waddleBrain::LiveLearning& learning,
+               waddleBrain::ContextKey learningContext, const waddleBrain::ShadowAdvisor& shadow,
+               const waddleBrain::AutonomousController& autonomous, const waddleBrain::BrainStorage& brain);
