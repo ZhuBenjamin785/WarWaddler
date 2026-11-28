@@ -37,7 +37,7 @@ constexpr uint32_t imuSampleMs = 50;
 constexpr char sdMountPoint[] = "/sd";
 constexpr size_t keySize = 32;
 enum class ScanStage { Idle, Wifi, Bluetooth };
-enum class Screen { Dashboard, Map, Settings, Charging, Brain };
+enum class Screen { Dashboard, Map, Settings, Charging, Brain, DuckName };
 enum Key : uint32_t {
     Escape = 1 << 0, Up = 1 << 1, Down = 1 << 2, Left = 1 << 3,
     Right = 1 << 4, Enter = 1 << 5, Record = 1 << 6, Any = 1 << 7, MapKey = 1 << 8,
@@ -91,6 +91,9 @@ uint32_t keysDown = 0;
 uint8_t theme = 0, normalBrightness;
 int selectedSetting = 0;
 const char* settingsMessage = "";
+char duckName[deviceSettings::duckNameCapacity]{};
+char duckNameDraft[deviceSettings::duckNameCapacity]{};
+uint64_t heldNameKeys = 0;
 ChargeMonitor charge;
 uint32_t lastChargeRead = 0;
 bool receivedNmea = false;
@@ -1018,7 +1021,67 @@ uint32_t readKeys() {
     return pressed;
 }
 
+uint64_t nameKeyMask(int x, int y) {
+    // The Cardputer keyboard exposes four rows of fourteen physical positions.
+    return x >= 0 && x < 14 && y >= 0 && y < 4 ? uint64_t{1} << (y * 14 + x) : 0;
+}
+
+bool handleDuckNameKeys(uint32_t pressed) {
+    if (pressed & Escape) {
+        settingsMessage = "";
+        screen = Screen::Settings;
+        return true;
+    }
+    if (pressed & Enter) {
+        const char* first = duckNameDraft;
+        while (*first == ' ') ++first;
+        const char* last = first + strlen(first);
+        while (last > first && last[-1] == ' ') --last;
+        char name[deviceSettings::duckNameCapacity]{};
+        memcpy(name, first, last - first);
+        if (strcmp(duckName, name) != 0 && !deviceSettings::saveDuckName(name)) {
+            settingsMessage = "Could not save name. Try again.";
+            return true;
+        }
+        strcpy(duckName, name);
+        settingsMessage = *name ? "Duck name saved" : "Duck name reset";
+        screen = Screen::Settings;
+        return true;
+    }
+
+    auto& keyboard = M5Cardputer.Keyboard;
+    const auto& modifiers = keyboard.keysState();
+    uint64_t current = 0;
+    size_t length = strlen(duckNameDraft);
+    bool redraw = false;
+    for (const auto& point : keyboard.keyList()) {
+        const uint64_t key = nameKeyMask(point.x, point.y);
+        if (!key) continue;
+        current |= key;
+        if (heldNameKeys & key) continue;
+        const auto value = keyboard.getKeyValue(point);
+        if (value.value_first == KEY_BACKSPACE) {
+            if (length) duckNameDraft[--length] = '\0';
+        } else {
+            const char character = modifiers.shift || keyboard.capslocked() ? value.value_second : value.value_first;
+            if (modifiers.ctrl || modifiers.alt || !deviceSettings::duckNameCharacter(character)) continue;
+            if (length + 1 == sizeof(duckNameDraft)) {
+                settingsMessage = "Name is full (14 characters)";
+                redraw = true;
+                continue;
+            }
+            duckNameDraft[length++] = character;
+            duckNameDraft[length] = '\0';
+        }
+        settingsMessage = "";
+        redraw = true;
+    }
+    heldNameKeys = current;
+    return redraw;
+}
+
 bool handleKeys(uint32_t pressed) {
+    if (screen == Screen::DuckName) return handleDuckNameKeys(pressed);
     if (!pressed) return false;
     if (screen == Screen::Charging) {
         if (pressed & (Any | Escape)) {
@@ -1127,13 +1190,23 @@ bool handleKeys(uint32_t pressed) {
             if (!(pressed & Enter)) return false;
             startCharging();
             return true;
-        case deviceSettings::Setting::Theme:
+        case deviceSettings::Setting::Theme: {
             if (!(pressed & (Left | Right | Enter))) return false;
             const int direction = pressed & Left ? -1 : 1;
             const int count = dashboardThemeCount();
             theme = (theme + count + direction) % count;
             setDashboardTheme(theme);
             settingsMessage = deviceSettings::saveTheme(theme) ? "" : "Theme kept for this boot";
+            return true;
+        }
+        case deviceSettings::Setting::DuckName:
+            if (!(pressed & Enter)) return false;
+            strcpy(duckNameDraft, duckName);
+            heldNameKeys = 0;
+            for (const auto& point : M5Cardputer.Keyboard.keyList())
+                heldNameKeys |= nameKeyMask(point.x, point.y);
+            settingsMessage = "";
+            screen = Screen::DuckName;
             return true;
     }
     return false;
@@ -1160,8 +1233,12 @@ void draw() {
         return;
     }
     const bool fix = hasFix();
+    if (screen == Screen::DuckName) {
+        drawDuckName(duckNameDraft, settingsMessage);
+        return;
+    }
     if (screen == Screen::Settings) {
-        drawSettings(selectedSetting, batteryPercent, recording, settingsMessage);
+        drawSettings(selectedSetting, batteryPercent, recording, settingsMessage, duckName);
         return;
     }
     const auto ble = bleSurvey::state();
@@ -1171,7 +1248,7 @@ void draw() {
     drawDashboard({ now, wifiTotal, bluetoothTotal, scans, batteryPercent, satellites, bleReady, recording, fix, hadGpsFix && !fix,
                     receivedNmea && now - lastNmea <= fixMaxAgeMs, sdMounted, surveyClock::foodPoints(), surveyClock::foodProgress(),
                     logPath[0] ? logPath + 1 : "", usbRecordings::busy() ? "USB import" : status,
-                    movement.state().mode });
+                    duckName, movement.state().mode });
 }
 }  // namespace
 
@@ -1180,6 +1257,7 @@ void setup() {
     M5Cardputer.begin(config, true);
     beginDashboard();
     theme = deviceSettings::loadTheme();
+    deviceSettings::loadDuckName(duckName);
     if (theme >= dashboardThemeCount()) theme = 0;
     setDashboardTheme(theme);
     usbRecordings::begin();

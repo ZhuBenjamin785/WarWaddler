@@ -29,6 +29,7 @@ struct Dashboard {
     uint32_t foodProgress;
     const char* filename;
     const char* status;
+    const char* duckName;
     MovementMode movement;
 };
 
@@ -36,7 +37,8 @@ void beginDashboard();
 uint8_t dashboardThemeCount();
 void setDashboardTheme(uint8_t theme);
 void drawDashboard(const Dashboard& state);
-void drawSettings(int selected, int batteryPercent, bool recording, const char* message);
+void drawSettings(int selected, int batteryPercent, bool recording, const char* message, const char* duckName);
+void drawDuckName(const char* draft, const char* message);
 void drawCharging(const ChargeStatus& battery, uint32_t now);
 void drawRouteMap(const RouteTrack& route, bool recording, uint32_t elapsedSeconds, int speedTenths);
 void drawBrain(const TelemetrySnapshot& state, uint8_t page, int32_t food,

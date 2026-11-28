@@ -113,6 +113,43 @@ void drawBattery(lgfx::LGFXBase& out, int percent, int x = 74) {
     words(out, x + 19, 7, Ink, label);
 }
 
+void drawDrivingDuck(lgfx::LGFXBase& out, uint32_t now, int idlePose, const char* face) {
+    constexpr int shakeX[] = {0, 1, 0, -1};
+    constexpr int shakeY[] = {0, 1, 0, -1};
+    const int phase = (now / 125) % 4;
+    const int x = 30 + shakeX[phase], y = 53 + shakeY[phase];
+    const auto ink = color(out, Ink);
+    const auto paint = color(out, Blue);
+    const auto highlight = color(out, 9);
+    out.fillEllipse(59, 88, 29, 4, color(out, 0));
+
+    // Open cabin behind the existing seated sprite.
+    out.fillRect(x + 8, y + 1, 4, 16, ink);
+    out.fillRect(x + 46, y + 1, 4, 16, ink);
+    out.fillRect(x + 12, y + 4, 34, 11, color(out, Paper));
+    out.fillRect(x + 12, y + 12, 34, 4, highlight);
+    drawDuck(out, 28 + shakeX[phase], 29 + shakeY[phase], idlePose, face);
+
+    // Front view with square fenders, round lamps and seven grille slots.
+    out.fillRect(x + 1, y + 8, 10, 6, ink);
+    out.fillRect(x + 47, y + 8, 10, 6, ink);
+    out.fillRect(x + 2, y + 22, 11, 13, ink);
+    out.fillRect(x + 45, y + 22, 11, 13, ink);
+    out.fillRect(x + 7, y + 13, 44, 15, ink);
+    out.fillRect(x + 10, y + 15, 38, 4, highlight);
+    out.fillRect(x + 1, y + 19, 56, 12, ink);
+    out.fillRect(x + 3, y + 20, 52, 8, paint);
+    out.fillRect(x + 18, y + 19, 22, 10, highlight);
+    for (int slot = 0; slot < 7; ++slot) out.fillRect(x + 19 + 3 * slot, y + 21, 2, 6, ink);
+    for (int lamp : {11, 46}) {
+        out.fillCircle(x + lamp, y + 23, 4, ink);
+        out.fillCircle(x + lamp, y + 23, 3, color(out, 4));
+        out.drawPixel(x + lamp - 1, y + 22, color(out, 2));
+    }
+    out.fillRect(x + 4, y + 29, 50, 4, ink);
+    out.fillRect(x + 22, y + 30, 14, 2, color(out, 3));
+}
+
 void compose(lgfx::LGFXBase& out, const Dashboard& state) {
     out.drawFastVLine(120, 5, 125, color(out, Line));
     words(out, 6, 7, state.recording ? Olive : Amber, "WarWaddler");
@@ -125,11 +162,17 @@ void compose(lgfx::LGFXBase& out, const Dashboard& state) {
     else snprintf(foodStatus, sizeof(foodStatus), "%ld food %u/%u", static_cast<long>(state.food),
                   unsigned(state.foodProgress), unsigned(duckFood::detectionsPerPoint));
     words(out, 6, 22, Ink, foodStatus);
+    if (*state.duckName) words(out, 6, 32, Olive, state.duckName);
 
-    const int pose = state.recording ? 1 + (state.now / 80) % walkPoses : idlePoses[(state.now / 350) % 4];
+    const int idlePose = idlePoses[(state.now / 350) % 4];
     const char* face = sprite + 1 + poseCount * poseStride + duckFood::expression(state.food) * faceStride;
-    out.fillEllipse(58, 88, 29, 3, color(out, 0));
-    drawDuck(out, 28, 29, pose, face);
+    if (state.recording && state.movement == MovementMode::Wardriving) {
+        drawDrivingDuck(out, state.now, idlePose, face);
+    } else {
+        const int pose = state.recording ? 1 + (state.now / 80) % walkPoses : idlePose;
+        out.fillEllipse(58, 88, 29, 3, color(out, 0));
+        drawDuck(out, 28, 29, pose, face);
+    }
 
     if (*state.filename) {
         char summary[20];
@@ -613,7 +656,8 @@ void composeBrain(lgfx::LGFXBase& out, const TelemetrySnapshot& state, uint8_t p
     words(out, 210, 125, Blue, pageLabel);
 }
 
-void composeSettings(lgfx::LGFXBase& out, int selected, int percent, bool recording, const char* message) {
+void composeSettings(lgfx::LGFXBase& out, int selected, int percent, bool recording,
+                     const char* message, const char* duckName) {
     words(out, 8, 7, Olive, "Settings", 2);
     drawBattery(out, percent, 187);
     out.drawFastHLine(8, 25, 224, color(out, Line));
@@ -637,6 +681,9 @@ void composeSettings(lgfx::LGFXBase& out, int selected, int percent, bool record
                 out.fillRect(200, y + 6, 8, 9, color(out, Line));
                 out.fillRect(210, y + 6, 8, 9, color(out, Olive));
                 break;
+            case deviceSettings::Setting::DuckName:
+                words(out, 136, y + 7, Blue, *duckName ? duckName : "Duck");
+                break;
         }
     }
     if (*message) words(out, 8, 108, Amber, message);
@@ -644,6 +691,19 @@ void composeSettings(lgfx::LGFXBase& out, int selected, int percent, bool record
         words(out, 8, 108, Blue, ", /  Change color");
     out.drawFastHLine(8, 119, 224, color(out, Line));
     words(out, 8, 124, Ink, "Esc Back     ; . Move     Ent Select");
+}
+
+void composeDuckName(lgfx::LGFXBase& out, const char* draft, const char* message) {
+    words(out, 8, 7, Olive, "Duck name", 2);
+    out.drawFastHLine(8, 25, 224, color(out, Line));
+    words(out, 8, 34, Ink, "14 characters. Leave blank to reset.");
+    out.fillRoundRect(8, 51, 224, 33, 4, color(out, Paper));
+    out.drawRoundRect(8, 51, 224, 33, 4, color(out, Olive));
+    words(out, 16, 60, *draft ? Ink : Blue, *draft ? draft : "Duck", 2);
+    out.drawFastHLine(16 + strlen(draft) * 12, 77, 9, color(out, Olive));
+    if (*message) words(out, 8, 99, Amber, message);
+    out.drawFastHLine(8, 119, 224, color(out, Line));
+    words(out, 8, 124, Ink, "Esc Cancel    Del Erase    Ent Save");
 }
 
 void drawSleepingDuck(lgfx::LGFXBase& out, uint32_t now) {
@@ -733,8 +793,12 @@ void drawDashboard(const Dashboard& state) {
     render(themes[themeIndex], [&](lgfx::LGFXBase& out) { compose(out, state); });
 }
 
-void drawSettings(int selected, int batteryPercent, bool recording, const char* message) {
-    render(themes[themeIndex], [&](lgfx::LGFXBase& out) { composeSettings(out, selected, batteryPercent, recording, message); });
+void drawSettings(int selected, int batteryPercent, bool recording, const char* message, const char* duckName) {
+    render(themes[themeIndex], [&](lgfx::LGFXBase& out) { composeSettings(out, selected, batteryPercent, recording, message, duckName); });
+}
+
+void drawDuckName(const char* draft, const char* message) {
+    render(themes[themeIndex], [&](lgfx::LGFXBase& out) { composeDuckName(out, draft, message); });
 }
 
 void drawCharging(const ChargeStatus& battery, uint32_t now) {

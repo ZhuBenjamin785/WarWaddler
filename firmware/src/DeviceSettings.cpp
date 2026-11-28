@@ -1,11 +1,13 @@
 #include "DeviceSettings.h"
 #include <Preferences.h>
+#include <string.h>
 
 namespace deviceSettings {
 namespace {
 constexpr char area[] = "ww-settings";
 constexpr char themeKey[] = "theme";
 constexpr char profileKey[] = "profile";
+constexpr char duckNameKey[] = "duck-name";
 }
 
 uint8_t loadTheme() {
@@ -28,5 +30,35 @@ OperatingProfile loadProfile() {
 bool saveProfile(OperatingProfile profile) {
     Preferences preferences;
     return preferences.begin(area) && preferences.putUChar(profileKey, profileIndex(profile)) == sizeof(uint8_t);
+}
+
+bool duckNameCharacter(char character) {
+    return (character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') ||
+           (character >= '0' && character <= '9') || character == ' ' || character == '-' ||
+           character == '\'' || character == '.';
+}
+
+void loadDuckName(char (&name)[duckNameCapacity]) {
+    name[0] = '\0';
+    Preferences preferences;
+    if (!preferences.begin(area, true) || !preferences.isKey(duckNameKey) ||
+        !preferences.getString(duckNameKey, name, sizeof(name))) return;
+    for (const char* letter = name; *letter; ++letter) {
+        if (!duckNameCharacter(*letter)) {
+            name[0] = '\0';
+            return;
+        }
+    }
+}
+
+bool saveDuckName(const char* name) {
+    const auto length = strlen(name);
+    if (length >= duckNameCapacity) return false;
+    for (const char* letter = name; *letter; ++letter)
+        if (!duckNameCharacter(*letter)) return false;
+    Preferences preferences;
+    if (!preferences.begin(area)) return false;
+    if (!length) return !preferences.isKey(duckNameKey) || preferences.remove(duckNameKey);
+    return preferences.putString(duckNameKey, name) == length;
 }
 }

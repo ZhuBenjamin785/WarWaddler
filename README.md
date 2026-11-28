@@ -88,6 +88,10 @@ In the Windows viewer, the mascot previews the food earned by the open recording
 
 ### Device settings
 
+Choose **Esc → Duck name**, type up to 14 characters, and press **Enter** to save it. Use **Del** to erase characters and **Esc** to cancel. Save an empty name to reset it. Your chosen name appears above the duck and stays on the Cardputer between restarts.
+
+During a recording, the dashboard puts the seated duck in a front-facing convertible when GPS movement is classified as **Wardriving**. The duck breathes in the seat as the car gently shakes. Walking still uses the existing waddle animation.
+
 Press **Esc** (the top-left backtick key) to open or close Settings. Use **;** and **.** to move, and **Enter** to select. On **Theme colors**, use **,** or **/** to cycle Custard, Pond, Sky, and Lilac. Changes apply immediately and carry across restarts.
 
 Choose **Charging mode** with USB power connected and the Cardputer’s power switch on. Entering saves an active recording, dims the screen, and suspends Wi-Fi, Bluetooth LE, and GPS input. The dark screen shows the sleeping duck on the left and estimated battery percentage and voltage on the right. A sustained voltage rise enables a rough time-to-full estimate. The Cardputer ADV has no direct charge-current or charge-state readout, so unplug detection depends on a detectable USB connection or voltage trend. Press any key to return to Settings and restore normal brightness and the survey radios.

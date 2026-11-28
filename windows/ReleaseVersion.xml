@@ -1,6 +1,6 @@
 ﻿<?xml version="1.0" encoding="utf-8"?>
-<warwaddler application="1.1.0">
-  <firmware version="1.1.0" target="cardputer-adv" usbSha256="a1d0514bb37b3dd70c30afeabc06d3e95fc1532d1a28a92384d98bcc8ff92a94" appSha256="1263e698b0587ee6db3ce119015d41b954c414df2ac371e3f150f415720bc121" />
+<warwaddler application="1.1.1">
+  <firmware version="1.1.1" target="cardputer-adv" usbSha256="03da12b1b2fe330a031c96f079505b8fb0c08a73e5cbb76aeb9435c956a01ce0" appSha256="985e5d87fea45107152021ca2cc32d10f414bcc06e7db5d70c6edd08b62a21e5" />
   <esptool version="5.4.0" windowsSha256="b7f6b9dd301a210b31f4829118c909c84aae23107f9ca1fdc14ccf4d7384be2e" sourceSha256="0ff7bdc531d1f10caeffa90ff74383f80bf952b74db73171d66cd445ff40aa5f" />
   <inno version="6.7.3" installerSha256="9c73c3bae7ed48d44112a0f48e66742c00090bdb5bef71d9d3c056c66e97b732" />
 </warwaddler>
