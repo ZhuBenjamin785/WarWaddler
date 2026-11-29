@@ -390,6 +390,7 @@ namespace SignalRoute
         public string PrepareRestore(BrainLibraryEntry entry, string folder, Func<string, bool> confirm)
         {
             var snapshot = BrainSnapshot.Read(entry.File);
+            if (!snapshot.CanRestore) throw new InvalidDataException("This firmware requires a verified brain with the supported scoring composition, evaluator configuration, and outcome semantics.");
             if (!BrainSnapshot.Comparable(entry.Snapshot, snapshot) ||
                 snapshot.Generation != entry.Snapshot.Generation || snapshot.Checksum != entry.Snapshot.Checksum)
                 throw new InvalidDataException("The source snapshot is invalid or has changed. Reopen the library before preparing a restore.");

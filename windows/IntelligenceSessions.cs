@@ -91,8 +91,8 @@ namespace SignalRoute
             var learning = view.Learning.Where(row => row.Session == session).ToArray();
             var decisions = view.Decisions.Where(row => row.Session == session).ToArray();
             var transitions = view.Transitions.Where(row => row.Session == session).ToArray();
-            var incidents = evaluations.Where(row => row.ReliabilityFailure)
-                .Concat(decisions.Where(row => row.Event == "recording_fault")).ToArray();
+            var incidents = evaluations.Where(row => row.ReliabilityFailure || row.SafetyIntervention)
+                .Concat(decisions.Where(row => row.Event == "recording_fault" || row.Event == "profile_deadline")).ToArray();
             var cards = new WrapPanel();
             IntelligenceWidgets.Heading(section, "Whole waddle metadata", session.StartUtc.HasValue ?
                 session.StartUtc.Value.UtcDateTime.ToString("u") : "Recorded elapsed clock. UTC start unavailable.");
@@ -103,6 +103,9 @@ namespace SignalRoute
                 (survey.MappedRouteMeters / 1609.344).ToString("0.00") + (survey.HasRecordedDistance ? " mi measured" : " mi mapped"));
             IntelligenceWidgets.Metric(cards, "Unique discoveries", survey == null ? "Unavailable" : survey.Networks.Count.ToString("N0"));
             IntelligenceWidgets.Metric(cards, "Observations", survey == null ? "Unavailable" : session.Observations.ToString("N0"));
+            var starts = session.Rows(IntelligenceKind.T).Select(row => row.UInt("evaluation_attempts_opened")).Max();
+            if (starts.HasValue)
+                IntelligenceWidgets.Metric(cards, "Observed window starts", Math.Max(starts.Value, (uint)session.Rows(IntelligenceKind.E).Count()).ToString("N0"));
             var last = session.Rows(IntelligenceKind.T).LastOrDefault(row => row.Event == "session_end");
             IntelligenceWidgets.Metric(cards, "GPS coverage", last == null || !last.Decimal("gps_coverage_pct").HasValue ? "Unavailable" :
                 (last.Decimal("gps_coverage_pct").Value / 100).ToString("P1"));
@@ -111,6 +114,11 @@ namespace SignalRoute
             section.Children.Add(charts);
             IntelligenceWidgets.Bars(charts, "Filtered movement samples", IntelligenceView.Count(telemetry.Select(row => row.Dimension("Movement"))));
             IntelligenceWidgets.Bars(charts, "Filtered environment samples", IntelligenceView.Count(telemetry.Select(row => row.OwnContext.ToString())));
+            IntelligenceWidgets.Bars(charts, "Filtered evaluation windows", new[] {
+                IntelligenceView.Pair("Logged attempts", evaluations.Length),
+                IntelligenceView.Pair("Reached full duration", evaluations.Count(row => row.Flag("full_window"))),
+                IntelligenceView.Pair("Accepted scores", learning.Count(row => row.Field("outcome") == "accepted" && IntelligenceView.Accepted(row))),
+                IntelligenceView.Pair("Accepted negatives", learning.Count(row => row.Field("outcome") == "negative" && IntelligenceView.Accepted(row))) });
             IntelligenceWidgets.Bars(charts, "Filtered outcomes", IntelligenceView.Count(learning.Select(row => row.Field("outcome"))));
             if (last != null)
                 IntelligenceWidgets.Bars(charts, "Whole waddle profile time", BrainContext.Profiles
@@ -216,7 +224,8 @@ namespace SignalRoute
             var events = learning.Concat(evaluations).Concat(transitions).Concat(decisions).OrderBy(row => row.Elapsed);
             IntelligenceWidgets.Table(section, events.Select(row => new CenterRow(row, Clock(row), KindName(row.Kind),
                     row.Event ?? row.Field("outcome") ?? row.Field("end_reason"), row.Profile,
-                    row.OwnContext.ToString(), row.Field("reason"), IntelligenceView.Format(row.Score("reward")))),
+                    row.OwnContext.ToString(), row.Field("reason") ?? (row.Field("evaluation_rejection") ?? "").Replace('_', ' '),
+                    IntelligenceView.Format(row.Score("reward")))),
                 new[] { "Time", "Source", "Event", "Profile", "Context", "Reason", "Measured reward" }, item => inspect(item.Record), 375);
         }
 
@@ -272,9 +281,58 @@ namespace SignalRoute
         {
             var parts = new List<string> { row.Session.Id + "  ·  " + Clock(row) + "  ·  " + KindName(row.Kind) };
             if (row.Event != null) parts.Add(row.Event);
+            if (row.Kind == IntelligenceKind.E || row.Kind == IntelligenceKind.L) parts.Add(row.ContractDetail);
+            if (row.ConflictingEvaluation) parts.Add("Conflicting evaluation identity");
             if (row.Profile != null) parts.Add("Active profile " + row.Profile);
             if (row.OwnContext.Index >= 0) parts.Add(row.OwnContext.ToString());
-            foreach (var field in new[] { "decision_id", "evaluation_id", "window_start_ms", "evaluation_start_ms",
+            if (row.ContextSchema == BrainSnapshot.ContextVersion)
+            {
+                string[] reasons = { "ready", "insufficient evidence", "stale", "unavailable", "incomplete scan",
+                    "truncated scan", "scan duration out of range", "uncertain movement", "host GPS service delay" };
+                string[] dimensions = { "movement", "radio", "battery", "GPS" };
+                foreach (var field in new[] { "context_reasons", "opening_context_reasons", "closing_context_reasons" })
+                {
+                    var mask = row.UInt(field);
+                    if (!mask.HasValue || mask.Value == 0) continue;
+                    for (int i = 0; i < dimensions.Length; ++i)
+                    {
+                        uint reason = (mask.Value >> (i * 4)) & 15;
+                        if (reason != 0) parts.Add(field.Replace('_', ' ') + " " + dimensions[i] + " " +
+                            (reason < reasons.Length ? reasons[reason] : "unknown"));
+                    }
+                }
+            }
+            if (row.Kind == IntelligenceKind.E && row.RewardSchema == BrainSnapshot.RewardVersion)
+            {
+                foreach (string component in DiagnosticRow.V2Components)
+                    parts.Add(component.Replace('_', ' ') + " " + IntelligenceView.Format(row.Score(component)));
+                foreach (string proxy in new[] { "wifi_opportunities", "ble_opportunities", "wifi_uncovered_ms",
+                             "ble_uncovered_ms", "radio_busy_ms", "display_frames", "duration_ms", "buffered_radio_rows",
+                             "unconfirmed_observations", "recorded_observations", "observable_drops", "excess_poll_ms", "gps_excess_poll_ms" })
+                    parts.Add(proxy.Replace('_', ' ') + " " + (row.Field(proxy) ?? "Unavailable"));
+                parts.Add("efficiency gate " + (row.Field("efficiency_gate") == null ? "unavailable" :
+                          row.Flag("efficiency_gate") ? "open" : "closed"));
+                parts.Add("evaluation " + (row.Field("evaluation_rejection") ?? "unavailable").Replace('_', ' '));
+            }
+            if (row.Kind == IntelligenceKind.E && row.OutcomeVersion == BrainSnapshot.AlgorithmVersion)
+            {
+                if (row.Field("evaluation_outcome") == "terminal_failure")
+                    parts.Add(row.TerminalEligible ? "Terminal outcome utility 0. Eligibility supported" :
+                        "Terminal outcome excluded from learning");
+                var failureAt = row.UInt("failure_elapsed_ms");
+                if (failureAt.HasValue) parts.Add("incident time " + IntelligenceView.Elapsed(failureAt.Value));
+                uint mask = row.UInt("failure_mask") ?? 0;
+                string[] types = { "storage I/O", "card removed", "radio buffer", "index capacity", "identifier",
+                    "Wi-Fi scan", "BLE scan", "radios unavailable", "GPS reception", "GPS unavailable", "GPS servicing",
+                    "foreground gap", "profile transition", "user stop", "insufficient evidence", "recording loss",
+                    "profile deadline", "internal queue" };
+                var observed = types.Where((name, index) => (mask & (1u << index)) != 0).ToArray();
+                if (observed.Length > 0) parts.Add("recorded evidence " + String.Join(", ", observed));
+            }
+            foreach (var field in new[] { "outcome_version", "evaluation_outcome", "failure_type", "failure_attribution",
+                     "failure_evidence", "failure_amount", "failure_detail", "failure_during_transition", "failure_count", "failure_mask",
+                     "safety_action", "learning_intake", "context_version", "normalized_radio_index", "radio_pairs", "context_gps_samples",
+                     "context_gps_fixes", "context_gps_state", "radio_last_attempt", "matching_context_samples", "changed_context_samples", "uncertain_context_samples", "decision_id", "evaluation_id", "window_start_ms", "evaluation_start_ms",
                      "previous_profile", "active_at_decision", "recommended_profile", "selection_type", "selection_reason",
                      "confidence", "economy_reward", "economy_count", "balanced_reward", "balanced_count",
                      "performance_reward", "performance_count", "controller_outcome", "requested_profile", "actual_profile",
@@ -286,7 +344,43 @@ namespace SignalRoute
                 string value = row.Field(field);
                 if (value != null) parts.Add(field.Replace('_', ' ') + " " + value);
             }
-            if (row.UInt("evaluation_id").HasValue) parts.Add("Associated evaluation: " + OutcomeText(row.Session.EvaluationLink(row)));
+            var evidenceVersion = row.UInt("evidence_version");
+            if (evidenceVersion == 1 || evidenceVersion == 2)
+            {
+                var mask = row.UInt("eligible_profile_mask") ?? 0;
+                parts.Add("policy evidence " + (row.Field("policy_evidence") ?? "Unavailable"));
+                parts.Add("probe " + (row.Field("probe_kind") ?? "Unavailable"));
+                parts.Add("exploration chance " + IntelligenceView.Format(row.Score("exploration_probability"), "P1"));
+                var fallback = row.Field("fallback_reason");
+                if (fallback != null) parts.Add("policy fallback " + fallback);
+                for (int i = 0; i < BrainContext.Profiles.Length; ++i)
+                {
+                    string name = BrainContext.Profiles[i], label = name.ToLowerInvariant();
+                    parts.Add(name + ((mask & (1u << i)) != 0 ? " eligible" : " excluded") +
+                        " · lifetime utility " + (row.Field(label + "_reward") ?? "Unavailable") +
+                        " · measured " + (row.Field(label + "_measured") ?? "Unavailable") +
+                        " · outings " + (row.Field(label + "_outings") ?? "Unavailable") +
+                        " · largest outing " + (row.Field(label + "_largest_outing") ?? "Unavailable") +
+                        " · SD " + (row.Field(label + "_utility_sd") ?? "Unavailable") +
+                        " · " + (row.Field(label + "_strength") ?? "Unavailable") +
+                        " · utility radius " + (row.Field(label + "_uncertainty") ?? "Unavailable") +
+                        " · bonus " + (row.Field(label + "_bonus") ?? "Unavailable") +
+                        " · selection score " + (row.Field(label + "_decision_score") ?? "Unavailable"));
+                    if (evidenceVersion == 2)
+                    {
+                        parts.Add(name + " recent utility " + (row.Field(label + "_adaptive_utility") ?? "Unavailable") +
+                            " · change " + (row.Field(label + "_utility_delta") ?? "Unavailable") +
+                            " · policy utility " + (row.Field(label + "_policy_utility") ?? "Unavailable") +
+                            " · effective evidence " + (row.Field(label + "_recent_effective") ?? "Unavailable") +
+                            " · recent SD " + (row.Field(label + "_recent_sd") ?? "Unavailable") +
+                            " · age " + (row.Field(label + "_evidence_age") ?? "Unavailable") +
+                            " · recent radius " + (row.Field(label + "_recent_radius") ?? "Unavailable") +
+                            " · " + (row.Field(label + "_recent_strength") ?? "Unavailable") +
+                            " · " + (row.Field(label + "_adaptive_origin") ?? "Unavailable"));
+                    }
+                }
+            }
+            if (row.Kind != IntelligenceKind.E && row.UInt("evaluation_id").HasValue) parts.Add("Associated evaluation: " + OutcomeText(row.Session.EvaluationLink(row)));
             return String.Join("  ·  ", parts);
         }
     }

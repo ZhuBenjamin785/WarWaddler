@@ -19,6 +19,7 @@ namespace SignalRoute
         private readonly BrainContext context;
         public readonly uint Elapsed;
         public readonly int Number;
+        public bool ConflictingEvaluation;
 
         public DiagnosticRow(WaddleSession session, IntelligenceKind kind, Dictionary<string, int> columns,
                              string[] fields, uint elapsed, int number)
@@ -56,6 +57,7 @@ namespace SignalRoute
         }
 
         public bool Flag(string name) { return Field(name) == "1"; }
+        public uint ContextSchema { get { return Field("context_version") == null ? BrainSnapshot.LegacyContextVersion : UInt("context_version") ?? 0u; } }
         public string Event { get { return Field("event"); } }
         public string Profile
         {
@@ -79,11 +81,92 @@ namespace SignalRoute
         }
         public bool ReliabilityFailure { get { return Kind == IntelligenceKind.E && Field("reliability_constraint") == "FAIL"; } }
         public string RewardGroup { get { return rewardGroup; } }
+        public static readonly string[] V2Components = { "reliability", "survey_adequacy", "resource_efficiency", "processing_health" };
+        private static readonly double[] V2Weights = { 0.35, 0.30, 0.25, 0.10 };
+        public uint? RewardSchema { get { return UInt("reward_version"); } }
+        public bool HasContract { get { return columns.ContainsKey("reward_composition_id") || columns.ContainsKey("evaluator_config_id"); } }
+        public bool CompatibleContract
+        {
+            get
+            {
+                if (!BrainSnapshot.KnownComposition(RewardSchema, ContextSchema) ||
+                    !BrainSnapshot.KnownOutcome(OutcomeVersion, RewardSchema, ContextSchema)) return false;
+                if (!HasContract) return true;
+                return RewardSchema == BrainSnapshot.RewardVersion && OutcomeVersion == BrainSnapshot.AlgorithmVersion &&
+                    UInt("reward_composition_id") == BrainSnapshot.CanonicalComposition &&
+                    UInt("evaluator_config_id") == BrainSnapshot.CanonicalConfiguration && UInt("session_token") > 0;
+            }
+        }
+        public string ContractDetail
+        {
+            get
+            {
+                return !HasContract ? (CompatibleContract ? "Historical contract" : "Unsupported historical schema") :
+                    (CompatibleContract ? "Verified scoring contract" : "Unsupported scoring contract") +
+                    " · Composition " + (Field("reward_composition_id") ?? "unavailable") +
+                    " · Evaluator " + (Field("evaluator_config_id") ?? "unavailable");
+            }
+        }
+        public string OutcomeCohort
+        {
+            get
+            {
+                return "Reward " + (RewardSchema.HasValue ? RewardSchema.Value.ToString() : "unknown") +
+                    " · Context " + ContextSchema + " · Outcomes " + OutcomeVersion + " · " +
+                    (CompatibleContract && RewardSchema == BrainSnapshot.RewardVersion &&
+                     OutcomeVersion == BrainSnapshot.AlgorithmVersion ? "Evaluator " + BrainSnapshot.CanonicalConfiguration :
+                     ContractDetail);
+            }
+        }
+        public uint OutcomeVersion { get { return Field("outcome_version") == null ? 1u : UInt("outcome_version") ?? 0u; } }
+        public string Attribution
+        {
+            get { return Field("failure_attribution") ?? (ReliabilityFailure ? "unknown" : null); }
+        }
+        public bool TerminalEligible
+        {
+            get
+            {
+                return Kind == IntelligenceKind.E && !ConflictingEvaluation && CompatibleContract && OutcomeVersion == BrainSnapshot.AlgorithmVersion &&
+                    RewardSchema == BrainSnapshot.RewardVersion && ContextSchema == BrainSnapshot.ContextVersion &&
+                    Field("evaluation_outcome") == "terminal_failure" && Field("end_reason") == "terminal_failure" &&
+                    Attribution == "confirmed_profile" && Field("failure_evidence") == "isolated" &&
+                    (Field("failure_type") == "profile_deadline" || Field("failure_type") == "internal_queue") &&
+                    Field("failure_during_transition") == "0" && Field("full_window") == "0" &&
+                    UInt("contributor_mask") == 0 && Score("reward") == 0 &&
+                    V2Components.All(part => Field(part) == null && Score("effective_" + part + "_weight") == 0) &&
+                    (!HasContract || (UInt("failure_elapsed_ms") == Elapsed && UInt("failure_amount") > 0)) && Flag("stable_context") &&
+                    OwnContext.Index >= 0 && UInt("closing_context") == (uint)OwnContext.Index && Flag("terminal_eligible");
+            }
+        }
+        public bool SafetyIntervention
+        {
+            get { return Field("safety_action") == "stop_and_cooldown" || Field("safety_action") == "stop_recording" ||
+                         Field("safety_action") == "suspend_autonomy"; }
+        }
 
         private string ReadRewardGroup()
         {
-            if (UInt("reward_version") != BrainSnapshot.RewardVersion) return null;
+            if (!CompatibleContract ||
+                (OutcomeVersion == BrainSnapshot.AlgorithmVersion && Field("evaluation_outcome") != "complete_v2")) return null;
             uint? mask = UInt("contributor_mask");
+            if (RewardSchema == BrainSnapshot.RewardVersion)
+            {
+                if (mask != 15) return null;
+                double sum = 0;
+                for (int i = 0; i < V2Components.Length; ++i)
+                {
+                    var score = Score(V2Components[i]);
+                    var weight = Score("effective_" + V2Components[i] + "_weight");
+                    if (!score.HasValue || !weight.HasValue || Math.Abs(weight.Value - V2Weights[i]) > 0.000005) return null;
+                    sum += V2Weights[i] * score.Value;
+                }
+                var gate = Field("reliability_constraint");
+                var reward = Score("reward");
+                if ((gate != "PASS" && gate != "FAIL") || !reward.HasValue ||
+                    Math.Abs(reward.Value - (gate == "FAIL" ? 0 : sum)) > 0.00002) return null;
+                return OutcomeCohort + " · Reliability 35% / Adequacy 30% / Resources 25% / Health 10%";
+            }
             // Reward v1 never assigns an energy score, because the firmware has no energy measurement.
             if (!mask.HasValue || mask == 0 || mask > 15 || (mask.Value & 2) != 0) return null;
             string[] parts = { "reliability", "energy", "processing", "gps" };
@@ -99,18 +182,28 @@ namespace SignalRoute
                 total += weight.Value;
                 if (available) weights.Add(part + " " + weight.Value.ToString("P3", CultureInfo.InvariantCulture));
             }
-            return Math.Abs(total - 1) <= 0.00005 ? "v" + UInt("reward_version") + " · " + String.Join(" / ", weights) : null;
+            return Math.Abs(total - 1) <= 0.00005 ? "v" + UInt("reward_version") + " · Context " +
+                ContextSchema + " · " + String.Join(" / ", weights) : null;
         }
         public bool Eligible
         {
-            get { return Kind == IntelligenceKind.E && Flag("full_window") && Flag("sufficient_evidence") &&
-                Flag("comparable") && BrainContext.Profiles.Contains(Profile) && Score("reward").HasValue && RewardGroup != null; }
+            get { return Kind == IntelligenceKind.E && !ConflictingEvaluation && Attribution != "external" && Flag("full_window") && Flag("sufficient_evidence") &&
+                Flag("comparable") && (ContextSchema == BrainSnapshot.LegacyContextVersion || Flag("stable_context")) &&
+                BrainContext.Profiles.Contains(Profile) && Score("reward").HasValue && RewardGroup != null; }
         }
 
         public BrainContext OwnContext { get { return context; } }
 
         private BrainContext ReadContext()
         {
+            if (ContextSchema == BrainSnapshot.ContextVersion)
+            {
+                string column = Kind == IntelligenceKind.E ? "opening_context" :
+                    Kind == IntelligenceKind.L ? "start_context" : Kind == IntelligenceKind.T ? "context_id" : "context";
+                uint? key = UInt(column);
+                return new BrainContext(key < BrainSnapshot.ContextCount ? (int)key.Value : -1);
+            }
+            if (ContextSchema != BrainSnapshot.LegacyContextVersion) return new BrainContext(-1);
             if (Kind == IntelligenceKind.S || Kind == IntelligenceKind.A || Kind == IntelligenceKind.L)
             {
                 uint? index = UInt(Kind == IntelligenceKind.L ? "evaluated_context" : "context");
@@ -125,6 +218,18 @@ namespace SignalRoute
         public string Dimension(string field)
         {
             var context = OwnContext;
+            if (ContextSchema != BrainSnapshot.LegacyContextVersion)
+            {
+                if (ContextSchema != BrainSnapshot.ContextVersion) return null;
+                switch (field)
+                {
+                    case "Movement": return context.Movement ?? Field("context_movement");
+                    case "Radio": return context.Radio ?? Field("context_radio_band");
+                    case "Battery": return context.Battery ?? Field("context_battery_band");
+                    case "GPS": return context.Gps ?? Field("context_gps_band");
+                    default: return null;
+                }
+            }
             switch (field)
             {
                 case "Movement": return context.Movement ?? Field("movement_mode");
@@ -183,25 +288,68 @@ namespace SignalRoute
             if (Survey != null && Survey.Samples.Count > 0) Latest = Math.Max(Latest, Survey.Samples.Last().Elapsed);
             foreach (var row in Rows(IntelligenceKind.E))
             {
-                // E stores no explicit evaluation ID. The evaluator sequence is its physical row number.
-                evaluationsByNumber[(uint)row.Number] = row;
+                // Historical rows use physical order. New rows carry a stable ID even when timestamps coincide.
+                var id = row.UInt("evaluation_id") ?? (uint)row.Number;
+                DiagnosticRow other;
+                if (evaluationsByNumber.TryGetValue(id, out other))
+                {
+                    if (other != null) other.ConflictingEvaluation = true;
+                    row.ConflictingEvaluation = true;
+                    evaluationsByNumber[id] = null;
+                }
+                else evaluationsByNumber.Add(id, row);
                 if (evaluationsByEnd.ContainsKey(row.Elapsed)) evaluationsByEnd[row.Elapsed] = null;
                 else evaluationsByEnd.Add(row.Elapsed, row);
             }
+            DiagnosticRow latestEnding = null;
+            foreach (var row in Rows(IntelligenceKind.E).Where(row => row.UInt("evaluation_id") > 0)
+                .OrderBy(row => row.UInt("start_elapsed_ms")).ThenBy(row => row.Elapsed))
+            {
+                if (latestEnding != null && row.UInt("start_elapsed_ms") < latestEnding.Elapsed)
+                    row.ConflictingEvaluation = latestEnding.ConflictingEvaluation = true;
+                if (latestEnding == null || row.Elapsed > latestEnding.Elapsed) latestEnding = row;
+            }
+            if (Rows(IntelligenceKind.E).Any(row => row.ConflictingEvaluation))
+                Warnings.Add("Conflicting evaluation windows remain visible and are excluded from scored comparisons.");
             var orderedEnds = evaluationsByEnd.Keys.OrderBy(value => value).ToList();
+            var learningByEvaluation = new Dictionary<DiagnosticRow, DiagnosticRow>();
+            bool conflictingLearning = false;
             foreach (var row in Rows(IntelligenceKind.L))
             {
                 uint? id = row.UInt("evaluation_id");
                 DiagnosticRow match;
-                if (!id.HasValue || !evaluationsByEnd.TryGetValue(row.Elapsed, out match) || match == null ||
+                if (!id.HasValue) continue;
+                bool found = row.OutcomeVersion == BrainSnapshot.AlgorithmVersion
+                    ? evaluationsByNumber.TryGetValue(id.Value, out match)
+                    : evaluationsByEnd.TryGetValue(row.Elapsed, out match);
+                if (!found || match == null || match.Elapsed != row.Elapsed || match.OutcomeVersion != row.OutcomeVersion ||
                     match.UInt("start_elapsed_ms") != row.UInt("evaluation_start_ms") || match.Profile != row.Profile ||
-                    match.UInt("reward_version") != row.UInt("reward_version")) continue;
+                    match.UInt("reward_version") != row.UInt("reward_version") || match.ContextSchema != row.ContextSchema ||
+                    match.HasContract != row.HasContract ||
+                    match.Field("reward_composition_id") != row.Field("reward_composition_id") ||
+                    match.Field("evaluator_config_id") != row.Field("evaluator_config_id") ||
+                    match.Field("session_token") != row.Field("session_token")) continue;
                 DiagnosticRow existing;
                 if (verifiedLinks.TryGetValue(id.Value, out existing) && existing != match) verifiedLinks[id.Value] = null;
                 else verifiedLinks[id.Value] = match;
-                links[row] = match;
-                if (match.Number != id.Value) EvaluationOrdinalsReliable = false;
+                if (!learningByEvaluation.TryGetValue(match, out existing))
+                {
+                    learningByEvaluation.Add(match, row);
+                    links[row] = match;
+                }
+                else if (existing != null &&
+                    (existing.Field("outcome") != row.Field("outcome") || existing.Score("reward") != row.Score("reward") ||
+                     existing.OwnContext.Index != row.OwnContext.Index || existing.Attribution != row.Attribution ||
+                     existing.Field("evaluation_outcome") != row.Field("evaluation_outcome")))
+                {
+                    links.Remove(existing);
+                    learningByEvaluation[match] = null;
+                    conflictingLearning = true;
+                }
+                if ((match.UInt("evaluation_id") ?? (uint)match.Number) != id.Value) EvaluationOrdinalsReliable = false;
             }
+            if (conflictingLearning)
+                Warnings.Add("Conflicting learning rows remain visible and are excluded from scored comparisons.");
             foreach (var row in Rows(IntelligenceKind.S).Concat(Rows(IntelligenceKind.A)))
             {
                 uint? id = row.UInt("evaluation_id");
@@ -209,7 +357,7 @@ namespace SignalRoute
                 if (!id.HasValue) continue;
                 if (!verifiedLinks.TryGetValue(id.Value, out match) &&
                     (!EvaluationOrdinalsReliable || !evaluationsByNumber.TryGetValue(id.Value, out match))) continue;
-                if (match == null || match.Elapsed > row.Elapsed) continue;
+                if (match == null || match.Elapsed > row.Elapsed || match.ContextSchema != row.ContextSchema) continue;
                 if (row.Kind == IntelligenceKind.S && match.UInt("start_elapsed_ms") != row.UInt("window_start_ms")) continue;
                 // advance() can publish the window boundary just before the controller logs its event.
                 if (row.Kind == IntelligenceKind.A && (row.Event != "evaluation" ||
@@ -315,8 +463,7 @@ namespace SignalRoute
                     { ++bad; continue; }
                     if (kind == IntelligenceKind.L ? !eventIds.Add(row.UInt("evaluation_id").Value) : !unique.Add(line))
                     { ++bad; continue; }
-                    if ((kind == IntelligenceKind.E || kind == IntelligenceKind.L) &&
-                        row.UInt("reward_version") != BrainSnapshot.RewardVersion) ++versions;
+                    if ((kind == IntelligenceKind.E || kind == IntelligenceKind.L) && !row.CompatibleContract) ++versions;
                     string context = row.Field(kind == IntelligenceKind.L ? "evaluated_context" : "context");
                     if (context != null && row.OwnContext.Index < 0) ++contexts;
                     rows.Add(row);
@@ -326,7 +473,7 @@ namespace SignalRoute
                     session.EvaluationOrdinalsReliable = bad == 0 && rows.Zip(rows.Skip(1),
                         (first, next) => first.Elapsed <= next.UInt("start_elapsed_ms")).All(ordered => ordered);
                 if (bad > 0) session.Warnings.Add(kind + " · " + bad + " malformed, mismatched or duplicate rows skipped.");
-                if (versions > 0) session.Warnings.Add(kind + " · " + versions + " rows with unknown reward versions. Scores are excluded from compatible comparisons.");
+                if (versions > 0) session.Warnings.Add(kind + " · " + versions + " rows with unsupported scoring contracts. Scores are excluded from compatible comparisons.");
                 if (contexts > 0) session.Warnings.Add(kind + " · " + contexts + " unrecognized contexts. Context details are unavailable.");
             }
         }

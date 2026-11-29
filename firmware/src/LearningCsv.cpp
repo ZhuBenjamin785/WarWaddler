@@ -11,7 +11,7 @@ void appendContext(CsvBuffer& csv, ContextKey context) {
 
 const char learningCsvHeader[] =
     "session_id,evaluation_id,elapsed_ms,evaluation_start_ms,operating_profile,mode_at_end,"
-    "start_context,evaluated_context,outcome,reason,window_end_reason,reward,confidence,reward_version,reliability_constraint\n";
+    "start_context,evaluated_context,outcome,reason,window_end_reason,reward,confidence,reward_version,reliability_constraint,context_version,outcome_version,evaluation_outcome,failure_attribution,reward_composition_id,evaluator_config_id,session_token\n";
 
 size_t formatLearningEvent(char* output, size_t capacity, const char* session, uint32_t sessionStart,
                            const LearningEvent& event) {
@@ -27,7 +27,11 @@ size_t formatLearningEvent(char* output, size_t capacity, const char* session, u
     csv.append(",%s,%s,%s", outcome, learningDecisionName(event.decision), evaluationEndName(event.endReason));
     if (event.reward.valid) csv.append(",%.5f", event.reward.value);
     else csv.append(",N/A");
-    csv.append(",%.5f,%u,%s\n", event.confidence, unsigned(event.rewardVersion), reliabilityName(event.reliability));
+    csv.append(",%.5f,%u,%s,%u,%u,%s,%s,%lu,%lu,%lu\n", event.confidence, unsigned(event.rewardVersion),
+               reliabilityName(event.reliability), unsigned(contextClassificationVersion), unsigned(event.outcomeVersion),
+               evaluationOutcomeName(event.evaluatedOutcome), failureAttributionName(event.attribution),
+               static_cast<unsigned long>(event.compositionId), static_cast<unsigned long>(event.configurationId),
+               static_cast<unsigned long>(event.sessionToken));
     return csv.size();
 }
 }

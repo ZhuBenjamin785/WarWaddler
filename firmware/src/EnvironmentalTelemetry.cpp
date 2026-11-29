@@ -283,11 +283,15 @@ const char telemetryCsvHeader[] =
     "scan_cycle_ms,mean_scan_cycle_ms,operating_profile,profile_active_ms,"
     "economy_session_ms,balanced_session_ms,performance_session_ms,event,previous_profile,"
     "scan_cycle_profile,profile_mean_scan_cycle_ms,battery_sample_profile,heap_sample_profile,"
-    "profile_dropped_observations,profile_sd_write_errors\n";
+    "profile_dropped_observations,profile_sd_write_errors,"
+    "context_version,context_id,context_reasons,normalized_radio_index,radio_pairs,radio_last_attempt,"
+    "context_gps_state,context_gps_samples,context_gps_fixes,"
+    "context_movement,context_radio_band,context_battery_band,context_gps_band,evaluation_attempts_opened\n";
 
 size_t formatTelemetryRow(char* output, size_t capacity, const char* session, uint32_t elapsed,
                           const TelemetrySnapshot& snapshot, const ProfileUsage& profile, TelemetryEvent event,
-                          OperatingProfile previous) {
+                          const waddleBrain::ContextSnapshot& perception,
+                          OperatingProfile previous, uint32_t attemptsOpened) {
     CsvRow row(output, capacity);
     row.append("%s,%lu", session, static_cast<unsigned long>(elapsed));
     const auto& movement = snapshot.movement;
@@ -330,6 +334,22 @@ size_t formatTelemetryRow(char* output, size_t capacity, const char* session, ui
     row.add(snapshot.heapSampleProfile);
     row.append(",%lu,%lu", static_cast<unsigned long>(metrics.droppedObservations),
                static_cast<unsigned long>(metrics.sdWriteErrors));
-    row.append("\n");
+    const auto key = perception.key();
+    row.append(",%u", unsigned(perception.version));
+    if (key.valid()) row.append(",%u", unsigned(key.index));
+    else row.append(",N/A");
+    row.append(",%u", unsigned(perception.reasons()));
+    if (perception.radio.valid()) row.append(",%.3f", perception.radioIndex / 120.0f);
+    else row.append(",N/A");
+    row.append(",%u,%u,%u,%u,%u", unsigned(perception.radioPairs), unsigned(perception.lastRadioAttempt),
+               unsigned(perception.gpsState), unsigned(perception.gpsSamples), unsigned(perception.gpsFixes));
+    constexpr const char* batteryBands[] = {"Low", "Moderate", "High"};
+    constexpr const char* gpsBands[] = {"Poor", "Moderate", "Good"};
+    row.append(",%s,%s,%s,%s",
+               perception.movement.valid() ? movementModeName(perception.movement.value) : "N/A",
+               perception.radio.valid() ? radioActivityName(perception.radio.value) : "N/A",
+               perception.battery.valid() ? batteryBands[unsigned(perception.battery.value)] : "N/A",
+               perception.gps.valid() ? gpsBands[unsigned(perception.gps.value)] : "N/A");
+    row.append(",%lu\n", static_cast<unsigned long>(attemptsOpened));
     return row.size();
 }

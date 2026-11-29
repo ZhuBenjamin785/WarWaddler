@@ -61,7 +61,7 @@ bool BrainStorage::apply(LiveLearning& learning, const BrainInfo& stored) {
 
 bool BrainStorage::load(BrainFiles& files, LiveLearning& learning) {
     if (unsaved || current.state == BrainSlot::Valid) return false;
-    const auto reward = learning.engine().configuration().rewardVersion;
+    const auto reward = rewardSchemaVersion;
     BrainInfo info[3];
     readSlots(files, reward, info);
     backup = info[2].state == BrainSlot::Valid;
@@ -108,11 +108,11 @@ void BrainStorage::failedMount(uint32_t now) {
     state = BrainStatus::NoCard;
 }
 
-bool BrainStorage::clearSlot(BrainFiles& files, const char* path, BrainSlot slot) {
-    if (slot == BrainSlot::Missing) return true;
-    if (slot == BrainSlot::Valid) return files.remove(path);
-    if (slot == BrainSlot::Error) return false;
-    // Keep files we cannot interpret. Never write over an incompatible or damaged snapshot.
+bool BrainStorage::clearSlot(BrainFiles& files, const char* path, const BrainInfo& slot) {
+    if (slot.state == BrainSlot::Missing) return true;
+    if (slot.state == BrainSlot::Valid && slot.format == brainFormatVersion) return files.remove(path);
+    if (slot.state == BrainSlot::Error) return false;
+    // Preserve pre-migration bytes as well as incompatible or damaged files.
     for (unsigned i = 0; i < 64; ++i) {
         char preserved[32];
         snprintf(preserved, sizeof(preserved), "/WaddleBrain/Keep%02u.bin", i);
@@ -130,8 +130,8 @@ bool BrainStorage::promote(BrainFiles& files, const BrainInfo& primary, const Br
     // A complete, verified temporary file is already recoverable during this rotation.
     if (primary.state == BrainSlot::Valid &&
         (previous.state != BrainSlot::Valid || primary.generation >= previous.generation)) {
-        if (!clearSlot(files, backupFile, previous.state) || !files.rename(primaryFile, backupFile)) return false;
-    } else if (!clearSlot(files, primaryFile, primary.state)) return false;
+        if (!clearSlot(files, backupFile, previous) || !files.rename(primaryFile, backupFile)) return false;
+    } else if (!clearSlot(files, primaryFile, primary)) return false;
     return files.rename(tempFile, primaryFile);
 }
 
@@ -155,7 +155,7 @@ bool BrainStorage::commit(BrainFiles& files, uint16_t reward, const LearningEntr
         if (best != 0) return false;
     }
     const uint64_t generation = previousGeneration + 1;
-    if (!clearSlot(files, tempFile, info[1].state) ||
+    if (!clearSlot(files, tempFile, info[1]) ||
         !writeBrain(files, tempFile, reward, generation, entries, data)) return false;
     const auto validated = readBrain(files, tempFile, reward);
     if (validated.state != BrainSlot::Valid || validated.generation != generation ||
@@ -172,7 +172,7 @@ bool BrainStorage::commit(BrainFiles& files, uint16_t reward, const LearningEntr
 }
 
 bool BrainStorage::save(BrainFiles& files, const LiveLearning& learning, uint32_t now) {
-    const auto reward = learning.engine().configuration().rewardVersion;
+    const auto reward = rewardSchemaVersion;
     if (!unsaved && same(current, readBrain(files, primaryFile, reward))) {
         state = BrainStatus::Saved;
         return true;
@@ -183,7 +183,7 @@ bool BrainStorage::save(BrainFiles& files, const LiveLearning& learning, uint32_
 bool BrainStorage::exportBrain(BrainFiles& files, const LiveLearning& learning) {
     state = BrainStatus::Error;
     if (!files.directory(brainFolder) || !files.directory(brainExports)) return false;
-    const auto reward = learning.engine().configuration().rewardVersion;
+    const auto reward = rewardSchemaVersion;
     for (unsigned i = 0; i < 1000; ++i) {
         char path[48], name[16];
         snprintf(name, sizeof(name), "Brain%03u.bin", i);
@@ -202,7 +202,7 @@ bool BrainStorage::exportBrain(BrainFiles& files, const LiveLearning& learning) 
 }
 
 bool BrainStorage::replace(BrainFiles& files, LiveLearning& learning, BrainCommand action, uint32_t now) {
-    const auto reward = learning.engine().configuration().rewardVersion;
+    const auto reward = rewardSchemaVersion;
     if (action == BrainCommand::Reset) {
         for (auto& entry : staging.entries) entry = LearningEntry{};
         staging.history = BrainHistory{};
@@ -246,7 +246,7 @@ bool BrainStorage::execute(BrainCommand action, bool recording, bool mounted, ui
     if (action == BrainCommand::Export) return exportBrain(files, learning);
     if (action == BrainCommand::Import || action == BrainCommand::Restore) {
         preview = readBrain(files, action == BrainCommand::Import ? brainImport : backupFile,
-                            learning.engine().configuration().rewardVersion);
+                            rewardSchemaVersion);
         if (preview.state != BrainSlot::Valid) { state = statusFor(preview.state); return false; }
     }
     if (replaces(action)) {

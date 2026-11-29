@@ -97,16 +97,8 @@ if ($BuildFirmware) {
     $FirmwareDirectory = $pioOutput
 }
 if (!$FirmwareDirectory) {
-    $candidates = @(
-        (Join-Path $project 'app/firmware'),
-        (Join-Path $project "dist/$appVersion/portable/firmware"),
-        $pioOutput
-    )
-    $FirmwareDirectory = $candidates | Where-Object {
-        (Test-Path -LiteralPath (Join-Path $_ 'WarWaddler-CardputerADV-usb.bin') -PathType Leaf) -and
-        (Test-Path -LiteralPath (Join-Path $_ 'WarWaddler-CardputerADV-app.bin') -PathType Leaf)
-    } | Select-Object -First 1
-    if (!$FirmwareDirectory) { $FirmwareDirectory = $pioOutput }
+    $pinnedRelease = Join-Path $project "dist/$appVersion/portable/firmware"
+    $FirmwareDirectory = if (Test-Path -LiteralPath $pinnedRelease) { $pinnedRelease } else { $pioOutput }
 }
 $usb = Join-Path $FirmwareDirectory 'WarWaddler-CardputerADV-usb.bin'
 $app = Join-Path $FirmwareDirectory 'WarWaddler-CardputerADV-app.bin'
@@ -157,6 +149,8 @@ $origin = if ($BuildFirmware) { 'built from project source' } else { 'SHA-256 pi
 $firmwareSource = Join-Path $firmware "WarWaddler-firmware-$firmwareVersion-source.zip"
 Compress-Archive -LiteralPath (Join-Path $firmwareProject 'src'), (Join-Path $firmwareProject 'platformio.ini'), (Join-Path $firmwareProject 'package_firmware.py') -DestinationPath $firmwareSource
 Copy-Item -LiteralPath (Join-Path $project 'README.md') -Destination $portable
+$docs = Join-Path $project 'docs'
+if (Test-Path -LiteralPath $docs -PathType Container) { Copy-Item -LiteralPath $docs -Destination $portable -Recurse }
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Third-party.txt') -Destination $portable
 
 & (Join-Path $PSScriptRoot 'Build.ps1') -OutputPath (Join-Path $portable 'WarWaddler.exe') -VersionFile $versionFile

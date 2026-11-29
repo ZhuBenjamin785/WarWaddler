@@ -1,3 +1,4 @@
+#include "ContextFixtures.h"
 #include "ShadowAdvisor.h"
 
 #include <stdio.h>
@@ -10,6 +11,7 @@
 
 namespace {
 using namespace waddleBrain;
+using namespace contextFixtures;
 
 TEST_FUNCTION ContextInput walking() {
     ContextInput input;
@@ -32,30 +34,27 @@ TEST_FUNCTION PerformanceEvaluation sample(uint32_t id, uint32_t start, Operatin
     evaluation.context.activity = env.radioActivity;
     evaluation.context.batteryPercent = env.batteryPercent;
     evaluation.context.gpsFixFraction = env.gpsFixFraction;
+    evaluatedIn(evaluation.context, env);
     evaluation.raw.gpsSentences = 60;
     evaluation.raw.gpsLiveMs = 60000;
     evaluation.reliability = ReliabilityConstraint::Passed;
     evaluation.fullWindow = evaluation.sufficientEvidence = evaluation.comparable = evaluation.suitableForLearning = true;
     evaluation.rewardVersion = RewardConfig{}.version;
+    fixedRewardComposition(evaluation, reward);
     evaluation.confidence = .70f;
     evaluation.reward.set(reward);
     return evaluation;
 }
 
-TEST_FUNCTION void stable(LiveLearning& learning, ContextKey context) {
-    for (int i = 0; i < 4; ++i) learning.observeContext(context);
-}
-
 TEST_FUNCTION bool train(LiveLearning& learning, uint8_t count, const float (&rewards)[profileCount]) {
     learning.toggle();
-    const auto key = learning.engine().classify(walking());
-    learning.beginSession(0, key);
+    const auto key = testContext(walking());
+    learning.beginSession(0, key, OperatingProfile::Economy);
     uint32_t index = 0;
     for (uint8_t i = 0; i < profileCount; ++i) {
         for (uint8_t n = 0; n < count; ++n) {
             const uint32_t start = index * 60000;
-            if (index) learning.openWindow(start, key);
-            stable(learning, key);
+            if (index) learning.openWindow(start, key, static_cast<OperatingProfile>(i));
             if (!learning.process(sample(++index, start, static_cast<OperatingProfile>(i), rewards[i])) ||
                 learning.event().decision != LearningDecision::Accepted) return false;
         }
@@ -68,7 +67,7 @@ TEST_FUNCTION bool train(LiveLearning& learning, uint8_t count, const float (&re
 TEST_FUNCTION bool modesAndColdStart() {
     LiveLearning learning;
     ShadowAdvisor shadow;
-    const auto key = learning.engine().classify(walking());
+    const auto key = testContext(walking());
     shadow.beginSession(100);
     if (learning.mode() != LearningMode::Manual ||
         shadow.openWindow(100, 101, key, OperatingProfile::Balanced, learning)) return false;
@@ -79,7 +78,7 @@ TEST_FUNCTION bool modesAndColdStart() {
     if (learning.mode() != LearningMode::Shadow ||
         !shadow.openWindow(100, 101, key, OperatingProfile::Balanced, learning)) return false;
     const auto* decision = shadow.current();
-    if (!decision || decision->reason != ShadowReason::InsufficientExperiences ||
+    if (!decision || decision->reason != ShadowReason::ColdStart ||
         decision->confidence != ShadowConfidence::Untrained ||
         decision->recommendation.profile != OperatingProfile::Balanced || !decision->matched ||
         decision->recommendedEstimate().experiences || shadow.sessionCounts().fallback != 1) return false;
@@ -98,7 +97,7 @@ TEST_FUNCTION bool duplicateBoundariesAndAgreement() {
     learning.toggle();
     learning.toggle();
     ShadowAdvisor shadow;
-    const auto key = learning.engine().classify(walking());
+    const auto key = testContext(walking());
     constexpr uint32_t start = UINT32_MAX - 10000u;
     shadow.beginSession(start);
     if (!shadow.openWindow(start, start + 1, ContextKey{}, OperatingProfile::Performance, learning)) return false;
@@ -132,7 +131,7 @@ TEST_FUNCTION bool staleAfterSustainedChange() {
     learning.toggle();
     ShadowAdvisor advisor;
     advisor.beginSession(0);
-    const auto key = learning.engine().classify(walking());
+    const auto key = testContext(walking());
     if (!advisor.openWindow(0, 0, key, OperatingProfile::Economy, learning)) return false;
     if (advisor.observeContext(ContextKey{}) || advisor.observeContext(ContextKey{}) ||
         advisor.observeContext(key) ||
@@ -150,30 +149,35 @@ TEST_FUNCTION bool staleAfterSustainedChange() {
 TEST_FUNCTION bool explorationUsesActualEvidence() {
     LiveLearning learning;
     learning.toggle();
-    const auto key = learning.engine().classify(walking());
-    learning.beginSession(0, key);
+    const auto key = testContext(walking());
+    learning.beginSession(0, key, defaultProfile);
     for (uint32_t i = 0; i < 3; ++i) {
-        if (i) learning.openWindow(i * 60000, key);
-        stable(learning, key);
+        if (i) learning.openWindow(i * 60000, key, defaultProfile);
         if (!learning.process(sample(i + 1, i * 60000, defaultProfile, .7f))) return false;
     }
     learning.endSession();
     learning.toggle();
     ShadowAdvisor advisor;
     advisor.beginSession(190000);
-    if (!advisor.openWindow(190000, 190000, key, defaultProfile, learning)) return false;
-    const auto& decision = advisor.eventDecision();
-    return decision.recommendation.reason == RecommendationReason::Exploration &&
-        decision.reason == ShadowReason::UndertrainedAction && decision.recommendation.profile != defaultProfile &&
-        decision.confidence == ShadowConfidence::Untrained && advisor.sessionCounts().exploration == 1 &&
-        decision.explorationProbability == .20f && learning.engine().statistics().experiences == 3;
+    for (uint32_t i = 0; i < 20; ++i) {
+        const uint32_t time = 190000 + i * 60000;
+        if (!advisor.openWindow(time, time, key, defaultProfile, learning)) return false;
+        const auto& decision = advisor.eventDecision();
+        if (decision.recommendation.probe == ExplorationKind::Coverage)
+            return decision.recommendation.reason == RecommendationReason::Exploration &&
+                decision.reason == ShadowReason::UndertrainedAction && decision.recommendation.profile != defaultProfile &&
+                decision.confidence == ShadowConfidence::Untrained && decision.explorationProbability > .40f &&
+                decision.explorationProbability < .50f && learning.engine().statistics().experiences == 3;
+        if (!advisor.closeWindow(time, i + 1, true)) return false;
+    }
+    return false;
 }
 
 TEST_FUNCTION bool checkTrained(uint8_t count, const float (&rewards)[profileCount], OperatingProfile expected,
                                 ShadowReason reason, ShadowConfidence confidence) {
     LiveLearning learning;
     if (!train(learning, count, rewards)) return false;
-    const auto key = learning.engine().classify(walking());
+    const auto key = testContext(walking());
     ShadowAdvisor advisor;
     advisor.beginSession(10000000);
     bool sawExploration = false, sawExploitation = false;
@@ -200,9 +204,9 @@ TEST_FUNCTION bool trainedChoicesAndConfidence() {
     const float clear[profileCount] = {.55f, .59f, .9f};
     const float similar[profileCount] = {.82f, .84f, .61f};
     return checkTrained(20, clear, OperatingProfile::Performance, ShadowReason::HighestSupportedReward,
-                        ShadowConfidence::High) &&
+                        ShadowConfidence::Low) &&
         checkTrained(12, clear, OperatingProfile::Performance, ShadowReason::HighestSupportedReward,
-                     ShadowConfidence::Moderate) &&
+                     ShadowConfidence::Low) &&
         checkTrained(20, similar, OperatingProfile::Balanced, ShadowReason::SimilarSupportedRewards,
                      ShadowConfidence::Low);
 }
@@ -211,14 +215,13 @@ TEST_FUNCTION bool learnOnlyExecutedProfile() {
     LiveLearning learning;
     learning.toggle();
     learning.toggle();
-    const auto key = learning.engine().classify(walking());
-    learning.beginSession(0, key);
+    const auto key = testContext(walking());
+    learning.beginSession(0, key, OperatingProfile::Performance);
     ShadowAdvisor advisor;
     advisor.beginSession(0);
     if (!advisor.openWindow(0, 0, key, OperatingProfile::Performance, learning) ||
         advisor.current()->recommendation.profile != OperatingProfile::Balanced ||
         learning.totals().accepted()) return false;
-    stable(learning, key);
     if (!learning.process(sample(1, 0, OperatingProfile::Performance, .81f)) ||
         learning.event().decision != LearningDecision::Accepted ||
         !advisor.closeWindow(0, 1, false)) return false;
@@ -231,7 +234,7 @@ TEST_FUNCTION bool learnOnlyExecutedProfile() {
 }
 }
 
-static_assert(sizeof(waddleBrain::ShadowAdvisor) < 256, "Shadow state must remain bounded");
+static_assert(sizeof(waddleBrain::ShadowAdvisor) < 512, "Shadow state must remain bounded");
 
 #define SHADOW_TESTS(check) \
     check(modesAndColdStart) \

@@ -10,6 +10,7 @@
 #include "AutonomousController.h"
 #include "BrainStorage.h"
 #include "RouteTrack.h"
+#include "WaddleMood.h"
 #include <M5Cardputer.h>
 
 namespace {
@@ -159,12 +160,20 @@ void compose(lgfx::LGFXBase& out, const Dashboard& state) {
     words(out, 6, 22, Ink, foodStatus);
     if (*state.duckName) words(out, 6, 32, Olive, state.duckName);
 
-    const int idlePose = idlePoses[(state.now / 350) % 4];
+    const bool personality = state.cosmeticOptions & waddleLife::personalityBit;
+    const uint32_t animationNow = !personality || (state.cosmeticOptions & waddleLife::motionBit) ? state.now : 0;
+    const int idlePose = idlePoses[(animationNow / 350) % 4];
     const char* face = sprite + 1 + poseCount * poseStride + duckFood::expression(state.food) * faceStride;
+    char expression[faceWidth];
+    if (personality && waddleLife::moodEyes(state.mood) != waddleLife::Eyes::Original) {
+        memcpy(expression, face, sizeof(expression));
+        waddleLife::applyEyeOverlay(expression, waddleLife::moodEyes(state.mood));
+        face = expression;
+    }
     if (state.recording && state.movement == MovementMode::Wardriving) {
-        drawDrivingDuck(out, state.now, idlePose, face);
+        drawDrivingDuck(out, animationNow, idlePose, face);
     } else {
-        const int pose = state.recording ? 1 + (state.now / 80) % walkPoses : idlePose;
+        const int pose = state.recording ? 1 + (animationNow / 80) % walkPoses : idlePose;
         out.fillEllipse(58, 88, 29, 3, color(out, 0));
         drawDuck(out, 28, 29, pose, face);
     }
@@ -188,6 +197,11 @@ void compose(lgfx::LGFXBase& out, const Dashboard& state) {
     countBox(out, 82, "UNIQUE SIGNALS", true, uint64_t(state.wifi) + state.bluetooth, Amber);
     if (state.recording)
         words(out, 126, 115, state.movement == MovementMode::Unknown ? Amber : Olive, movementModeName(state.movement));
+    else if (personality && (state.cosmeticOptions & waddleLife::messagesBit)) {
+        char label[12];
+        snprintf(label, sizeof(label), "%.11s", waddleLife::moodName(state.mood));
+        words(out, 126, 115, Olive, label);
+    }
     words(out, 192, 115, Ink, "I BRAIN");
     words(out, 126, 124, Ink, "Esc SETTINGS");
     words(out, 203, 124, Ink, "M MAP");
@@ -410,21 +424,22 @@ void composeBrain(lgfx::LGFXBase& out, const TelemetrySnapshot& state, uint8_t p
             brainText(out, 48, "Window progress", value);
             if (reward.valid) snprintf(value, sizeof(value), "%.3f  %s", reward.value, profileName(evaluation.latestRewardProfile()));
             else strcpy(value, "N/A");
-            brainText(out, 57, "Last reward", value, 12, 126);
+            brainText(out, 57, "Last reward V2", value, 12, 126);
             const auto reliability = latest ? latest->score(RewardPart::Reliability) : EvaluationScore{};
             const char* constraint = latest ? reliabilityName(latest->reliability) : "N/A";
             if (reliability.valid) snprintf(value, sizeof(value), "%.3f  %s", reliability.value, constraint);
             else snprintf(value, sizeof(value), "N/A  %s", constraint);
             brainText(out, 66, "Reliability / gate", value);
-            const auto energy = latest ? latest->score(RewardPart::Energy) : EvaluationScore{};
-            const auto processing = latest ? latest->score(RewardPart::Processing) : EvaluationScore{};
-            const auto gps = latest ? latest->score(RewardPart::Gps) : EvaluationScore{};
-            brainDecimal(out, 75, "Energy", energy.valid, energy.value, "", 132, 3);
-            brainDecimal(out, 84, "Processing", processing.valid, processing.value, "", 132, 3);
-            brainDecimal(out, 93, "GPS quality", gps.valid, gps.value, "", 132, 3);
+            const auto adequacy = latest ? latest->score(RewardPart::Adequacy) : EvaluationScore{};
+            const auto efficiency = latest ? latest->score(RewardPart::Efficiency) : EvaluationScore{};
+            const auto health = latest ? latest->score(RewardPart::Health) : EvaluationScore{};
+            brainDecimal(out, 75, "Survey adequacy", adequacy.valid, adequacy.value, "", 132, 3);
+            brainDecimal(out, 84, "Resource efficiency", efficiency.valid, efficiency.value, "", 132, 3);
+            brainDecimal(out, 93, "Processing health", health.valid, health.value, "", 132, 3);
             brainDecimal(out, 102, "Reward confidence", reward.valid, evaluation.latestRewardConfidence(), "", 132, 3);
-            snprintf(value, sizeof(value), "%lu", static_cast<unsigned long>(evaluation.completedCount()));
-            brainText(out, 111, "Completed windows", value);
+            snprintf(value, sizeof(value), "%lu / %lu", static_cast<unsigned long>(evaluation.completedCount()),
+                     static_cast<unsigned long>(evaluation.attemptedCount()));
+            brainText(out, 111, "Full / started windows", value);
             break;
         }
         case 6: {
@@ -505,10 +520,10 @@ void composeBrain(lgfx::LGFXBase& out, const TelemetrySnapshot& state, uint8_t p
             else {
                 const auto& estimate = decision->recommendedEstimate();
                 if (!estimate.experiences) strcpy(value, "UNTRAINED / 0");
-                else snprintf(value, sizeof(value), "%.3f / %lu", estimate.estimatedReward,
-                              static_cast<unsigned long>(estimate.experiences));
+                else if (!estimate.adaptive.samples) snprintf(value, sizeof(value), "%.3f prior", estimate.estimatedReward);
+                else snprintf(value, sizeof(value), "%.3f / %.1f", estimate.adaptive.mean, estimate.adaptive.effective());
             }
-            brainText(out, 93, "Estimate / n", value);
+            brainText(out, 93, "Recent / evidence", value);
             const auto& counts = shadow.sessionCounts();
             snprintf(value, sizeof(value), "%lu/%lu/%lu", static_cast<unsigned long>(counts.matched),
                      static_cast<unsigned long>(counts.differed), static_cast<unsigned long>(counts.followed));
@@ -679,6 +694,9 @@ void composeSettings(lgfx::LGFXBase& out, int selected, int percent, bool record
             case deviceSettings::Setting::DuckName:
                 words(out, 136, y + 7, Blue, *duckName ? duckName : "Duck");
                 break;
+            case deviceSettings::Setting::DuckProfile:
+                words(out, 136, y + 7, Blue, "Life and mood");
+                break;
         }
     }
     if (*message) words(out, 8, 108, Amber, message);
@@ -794,6 +812,113 @@ void drawSettings(int selected, int batteryPercent, bool recording, const char* 
 
 void drawDuckName(const char* draft, const char* message) {
     render(themes[themeIndex], [&](lgfx::LGFXBase& out) { composeDuckName(out, draft, message); });
+}
+
+void drawDuckProfile(const waddleLife::History& h, waddleLife::Age age, waddleLife::Age away, waddleLife::Mood mood,
+                     unsigned energy, int32_t food, int battery, const char* name, const char* preference,
+                     int page, int selection, bool confirm, const char* message) {
+    using namespace waddleLife;
+    render(themes[themeIndex], [&](lgfx::LGFXBase& out) {
+        const char* const headings[] = {"Duck profile", "Survey history", "Duck and brain", "Milestones", "Personalize", "Profile data"};
+        words(out, 8, 7, Olive, headings[page], 2);
+        drawBattery(out, battery, 187);
+        out.drawFastHLine(8, 25, 224, color(out, Line));
+        auto detail = [&](int row, const char* label, const char* value) {
+            words(out, 8, 31 + row * 12, Blue, label);
+            words(out, 137, 31 + row * 12, Ink, value);
+        };
+        char value[24];
+        auto number = [&](int row, const char* label, uint64_t n) {
+            snprintf(value, sizeof(value), "%llu", static_cast<unsigned long long>(n));
+            detail(row, label, value);
+        };
+        auto duration = [&](int row, const char* label, uint64_t seconds) {
+            if (seconds >= 3600) snprintf(value, sizeof(value), "%llu h %02u m", static_cast<unsigned long long>(seconds / 3600),
+                                          unsigned(seconds / 60 % 60));
+            else snprintf(value, sizeof(value), "%u m %02u s", unsigned(seconds / 60), unsigned(seconds % 60));
+            detail(row, label, value);
+        };
+        auto distance = [&](int row, const char* label, uint64_t mm) {
+            snprintf(value, sizeof(value), "%.2f km", double(mm) / 1000000);
+            detail(row, label, value);
+        };
+        switch (page) {
+            case 0:
+                detail(0, "Name", *name ? name : "Duck");
+                detail(1, "Mood", moodName(mood));
+                snprintf(value, sizeof(value), "%ld", static_cast<long>(food));
+                detail(2, "Food", value);
+                number(3, "Fictional energy", energy);
+                if (age.known) {
+                    snprintf(value, sizeof(value), "%llu days", static_cast<unsigned long long>(age.seconds / daySeconds));
+                    detail(4, "Calendar age", value);
+                } else detail(4, "Calendar age", "Unavailable");
+                if (away.known) duration(5, away.calendar ? "Last waddle ago" : "Away (on-time)", away.seconds);
+                else detail(5, "Last waddle", "No record");
+                break;
+            case 1:
+                snprintf(value, sizeof(value), "%lu / %lu", static_cast<unsigned long>(h.meaningful),
+                         static_cast<unsigned long>(h.completed));
+                detail(0, "Meaningful / saved", value);
+                number(1, "Interrupted", h.interrupted);
+                distance(2, "Verified distance", h.distanceMm);
+                duration(3, "Survey time", h.surveySeconds);
+                duration(4, "Longest outing", h.longestSeconds);
+                duration(5, "Powered on", h.poweredSeconds);
+                break;
+            case 2:
+                number(0, "Accepted outcomes", h.learned);
+                number(1, "Confirmed terminal", h.terminal);
+                number(2, "Exploration", h.probes);
+                number(3, "Auto transitions", h.transitions);
+                number(4, "Learning milestones", lessonBadgeCount(h.badges));
+                detail(5, "Established now", preference);
+                break;
+            case 3: {
+                const int first = selection < 4 ? 0 : selection - 3;
+                for (int n = 0; n < 4; ++n) {
+                    const int index = first + n;
+                    words(out, 8, 31 + n * 12, index == selection ? Olive : Ink, index == selection ? ">" : " ");
+                    words(out, 23, 31 + n * 12, Ink, badgeName(static_cast<Badge>(index)));
+                    words(out, 155, 31 + n * 12, Blue, h.badges & (1u << index) ? "Earned" : "Locked");
+                }
+                number(4, "Earned", badgeCount(h.badges));
+                char recent[36];
+                snprintf(recent, sizeof(recent), "Latest: %s", badgeName(h.lastBadge));
+                words(out, 8, 91, Blue, recent);
+                break;
+            }
+            case 4: {
+                const char* const toggles[] = {"Personality", "Animate duck", "Mood messages"};
+                for (int i = 0; i < 3; ++i) {
+                    words(out, 8, 31 + i * 14, Olive, selection == i ? ">" : " ");
+                    words(out, 23, 31 + i * 14, Ink, toggles[i]);
+                    words(out, 137, 31 + i * 14, Blue, h.options & (1u << i) ? "On" : "Off");
+                }
+                words(out, 8, 85, Blue, "Rename in Settings > Duck name");
+                break;
+            }
+            case 5:
+                number(0, "Times fed", h.fed);
+                distance(1, "Longest by distance", h.longestMm);
+                words(out, 8, 58, Blue, "E  Export snapshot to microSD");
+                words(out, 8, 70, Amber, "X  Reset personal statistics");
+                if (confirm) words(out, 8, 88, Amber, "Reset?  Ent Confirm   Esc Cancel");
+                else words(out, 8, 88, Ink, "History tracked since 1.2.7");
+                break;
+        }
+        if (*message) words(out, 8, 107, Amber, message);
+        else if (page == 0) words(out, 8, 107, Olive, "Ent Feed    ", 1);
+        else if (page == 3) words(out, 8, 107, Olive, "; . Browse milestones");
+        else if (page == 4) words(out, 8, 107, Olive, "; . Select   Ent Toggle");
+        if (page == 0 && !*message && (h.options & personalityBit) && (h.options & messagesBit))
+            words(out, 80, 107, Blue, moodMessage(mood));
+        out.drawFastHLine(8, 119, 224, color(out, Line));
+        snprintf(value, sizeof(value), "Esc Back   , /  Pages");
+        words(out, 8, 124, Ink, value);
+        snprintf(value, sizeof(value), "%d/%d", page + 1, duckProfilePages);
+        words(out, 208, 124, Blue, value);
+    });
 }
 
 void drawCharging(const ChargeStatus& battery, uint32_t now) {

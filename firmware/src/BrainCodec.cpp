@@ -4,7 +4,7 @@
 
 namespace waddleBrain {
 namespace {
-constexpr uint16_t algorithmId = 1;  // Contextual epsilon-greedy.
+constexpr uint16_t algorithmId = 1;  // Contextual bandit family.
 constexpr uint8_t magic[] = {'W', 'D', 'B', 'R'};
 
 void put(uint8_t* bytes, uint64_t value, size_t count) {
@@ -83,6 +83,18 @@ void header(uint8_t* bytes, uint16_t rewardVersion, uint64_t generation) {
 void encodeEntry(uint8_t* output, const LearningEntry& entry) {
     put(output, bits(entry.estimatedReward), 4);
     put(output + 4, entry.experiences, 4);
+    put(output + 8, bits(entry.measuredMean), 4);
+    put(output + 12, bits(entry.m2), 4);
+    put(output + 16, entry.measured, 4);
+    put(output + 20, entry.outings, 4);
+    put(output + 24, entry.largestOuting, 4);
+    put(output + 28, bits(entry.adaptive.mean), 4);
+    put(output + 32, bits(entry.adaptive.moment), 4);
+    put(output + 36, bits(entry.adaptive.weightSquares), 4);
+    put(output + 40, bits(entry.adaptive.outingSquares), 4);
+    put(output + 44, entry.adaptive.age, 2);
+    put(output + 46, entry.adaptive.samples, 1);
+    put(output + 47, 0, 1);
 }
 }
 
@@ -101,15 +113,43 @@ BrainInfo readBrain(BrainFiles& files, const char* path, uint16_t rewardVersion,
         get(bytes, sizeof(magic)) == get(magic, sizeof(magic))) {
         uint8_t expected[brainHeaderBytes]{};
         header(expected, rewardVersion, 0);
-        bool compatible = true;
+        const auto layout = get(bytes + 4, 2);
+        const bool legacy = layout == 1;
+        const bool hasStatistics = layout >= 3;
+        const bool hasAdaptive = layout == brainFormatVersion;
+        bool compatible = !legacy || (rewardVersion == rewardSchemaVersion &&
+            rewardContract::configurationId == rewardContract::stage8CConfigurationId &&
+            rewardContract::compositionId == rewardContract::stage8CCompositionId);
+        if (legacy) {
+            put(expected + 4, 1, 2);
+            put(expected + 20, legacyBrainPayloadBytes, 4);
+        }
+        if (layout == 2) {
+            put(expected + 4, 2, 2);
+            put(expected + 20, priorBrainPayloadBytes, 4);
+        }
+        if (layout == 3) {
+            put(expected + 4, 3, 2);
+            put(expected + 20, statisticalBrainPayloadBytes, 4);
+        }
         for (uint8_t i = 4; i < 24; ++i) compatible &= bytes[i] == expected[i];
         if (!compatible) result.state = BrainSlot::Incompatible;
         else {
             const uint64_t generation = get(bytes + 24, 8);
             const uint32_t expectedCrc = get(bytes + 32, 4);
             uint32_t crc = checksum(UINT32_MAX, bytes, 32);
+            bool valid = generation != 0;
+            if (valid && !legacy) {
+                valid = files.read(bytes, brainIdentityBytes) == brainIdentityBytes;
+                if (valid && (get(bytes, 4) != rewardContract::compositionId ||
+                              get(bytes + 4, 4) != rewardContract::configurationId)) {
+                    valid = false;
+                    result.state = BrainSlot::Incompatible;
+                }
+                if (valid) crc = checksum(crc, bytes, brainIdentityBytes);
+            }
             BrainHistory history;
-            bool valid = generation && files.read(bytes, sizeof(bytes)) == sizeof(bytes);
+            valid = valid && files.read(bytes, sizeof(bytes)) == sizeof(bytes);
             if (valid) {
                 crc = checksum(crc, bytes, sizeof(bytes));
                 valid = decodeHistory(bytes, history);
@@ -118,16 +158,33 @@ BrainInfo readBrain(BrainFiles& files, const char* path, uint16_t rewardVersion,
             uint16_t knownContexts = 0, knownActions = 0;
             bool contextHasSamples = false;
             for (uint16_t i = 0; i < contextActionCount && valid; ++i) {
-                if (files.read(bytes, 8) != 8) {
+                const size_t entryBytes = hasAdaptive ? brainEntryBytes : hasStatistics ? statisticalBrainEntryBytes : 8;
+                if (files.read(bytes, entryBytes) != entryBytes) {
                     valid = false;
                     break;
                 }
-                crc = checksum(crc, bytes, 8);
-                const float value = reward(get(bytes, 4));
-                const uint32_t count = get(bytes + 4, 4);
-                valid = value >= 0 && value <= 1 && (count || value == 0);
-                total += count;
-                if (count) {
+                crc = checksum(crc, bytes, entryBytes);
+                LearningEntry entry;
+                entry.estimatedReward = reward(get(bytes, 4));
+                entry.experiences = get(bytes + 4, 4);
+                if (hasStatistics) {
+                    entry.measuredMean = reward(get(bytes + 8, 4));
+                    entry.m2 = reward(get(bytes + 12, 4));
+                    entry.measured = get(bytes + 16, 4);
+                    entry.outings = get(bytes + 20, 4);
+                    entry.largestOuting = get(bytes + 24, 4);
+                }
+                if (hasAdaptive) {
+                    entry.adaptive.mean = reward(get(bytes + 28, 4));
+                    entry.adaptive.moment = reward(get(bytes + 32, 4));
+                    entry.adaptive.weightSquares = reward(get(bytes + 36, 4));
+                    entry.adaptive.outingSquares = reward(get(bytes + 40, 4));
+                    entry.adaptive.age = get(bytes + 44, 2);
+                    entry.adaptive.samples = bytes[46];
+                }
+                valid = (!hasAdaptive || !bytes[47]) && entry.valid();
+                total += entry.experiences;
+                if (entry.experiences) {
                     ++knownActions;
                     contextHasSamples = true;
                 }
@@ -135,16 +192,14 @@ BrainInfo readBrain(BrainFiles& files, const char* path, uint16_t rewardVersion,
                     if (contextHasSamples) ++knownContexts;
                     contextHasSamples = false;
                 }
-                if (output) {
-                    output->entries[i].estimatedReward = value;
-                    output->entries[i].experiences = count;
-                }
+                if (output) output->entries[i] = entry;
             }
             if (valid && files.read(bytes, 1) == 0 && (crc ^ UINT32_MAX) == expectedCrc &&
                 knownContexts == history.model.exploredContexts && knownActions == history.model.exploredActions &&
                 (total > UINT32_MAX ? UINT32_MAX : total) == history.model.experiences) {
                 if (output) output->history = history;
                 result.state = BrainSlot::Valid;
+                result.format = static_cast<uint16_t>(layout);
                 result.generation = generation;
                 result.crc = expectedCrc;
             }
@@ -158,16 +213,20 @@ bool writeBrain(BrainFiles& files, const char* path, uint16_t rewardVersion, uin
                 const LearningEntry (&entries)[contextActionCount], const BrainHistory& history) {
     // Existence is checked again before opening. The file layer runs on the single firmware loop.
     if (files.presence(path) != FilePresence::Missing || !files.open(path, true)) return false;
-    uint8_t head[brainHeaderBytes]{}, stats[48]{}, row[8]{};
+    uint8_t head[brainHeaderBytes]{}, identity[brainIdentityBytes]{}, stats[brainHistoryBytes]{}, row[brainEntryBytes]{};
     header(head, rewardVersion, generation);
+    put(identity, rewardContract::compositionId, 4);
+    put(identity + 4, rewardContract::configurationId, 4);
     encodeHistory(stats, history);
-    uint32_t crc = checksum(checksum(UINT32_MAX, head, 32), stats, sizeof(stats));
+    uint32_t crc = checksum(checksum(UINT32_MAX, head, 32), identity, sizeof(identity));
+    crc = checksum(crc, stats, sizeof(stats));
     for (const auto& entry : entries) {
         encodeEntry(row, entry);
         crc = checksum(crc, row, sizeof(row));
     }
     put(head + 32, crc ^ UINT32_MAX, 4);
-    bool written = files.write(head, sizeof(head)) && files.write(stats, sizeof(stats));
+    bool written = files.write(head, sizeof(head)) && files.write(identity, sizeof(identity)) &&
+        files.write(stats, sizeof(stats));
     for (uint16_t i = 0; i < contextActionCount && written; ++i) {
         encodeEntry(row, entries[i]);
         written = files.write(row, sizeof(row));

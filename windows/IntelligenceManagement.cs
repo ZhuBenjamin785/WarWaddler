@@ -54,7 +54,8 @@ namespace SignalRoute
             var backup = IntelligenceWidgets.Button("Save backup copy", () => ExportBrain(entry, true));
             var export = IntelligenceWidgets.Button("Export exact copy", () => ExportBrain(entry, false));
             var restore = IntelligenceWidgets.Button("Prepare card restore", () => RestoreBrain(entry), true);
-            backup.IsEnabled = export.IsEnabled = restore.IsEnabled = snapshot.Valid;
+            backup.IsEnabled = export.IsEnabled = snapshot.Valid;
+            restore.IsEnabled = snapshot.CanRestore;
             buttons.Children.Add(backup); buttons.Children.Add(export); buttons.Children.Add(restore);
             if (!snapshot.Valid)
             {
@@ -68,8 +69,8 @@ namespace SignalRoute
             IntelligenceWidgets.Metric(stats, "Trained actions", snapshot.Counters[4] + "/" + BrainSnapshot.ActionCount);
             IntelligenceWidgets.Metric(stats, "Learning coverage", snapshot.Coverage.ToString("P1"));
             IntelligenceWidgets.Heading(parent, "Read-only context-action table");
-            IntelligenceWidgets.Table(parent, ActionRows(snapshot, null, false),
-                new[] { "Context", "Profile", "Estimate", "Experiences", "Training", "Context evidence", "Relative preference" }, height: 250);
+            IntelligenceWidgets.Table(parent, ActionRows(snapshot, null, false), ActionColumns, height: 250);
+            RecentTable(parent, snapshot, null, false);
             Comparisons(parent, entry);
         }
 
@@ -197,6 +198,18 @@ namespace SignalRoute
                     IntelligenceWidgets.Table(comparison, ComparisonRows(baseline.Snapshot, target.Snapshot),
                         new[] { "Context", "Profile", "Reference estimate", "Reference n", "Compared estimate", "Compared n",
                             "Reward delta", "Change", "Reference preference", "Compared preference" }, height: 310);
+                    if (baseline.Snapshot.Format == BrainSnapshot.FormatVersion && target.Snapshot.Format == BrainSnapshot.FormatVersion)
+                    {
+                        IntelligenceWidgets.Heading(comparison, "Adaptive preference changes");
+                        var changed = Enumerable.Range(0, BrainSnapshot.ContextCount).Select(index => new {
+                            Context = new BrainContext(index),
+                            Before = BrainContext.Preference(baseline.Snapshot, index, recent: true).Label,
+                            After = BrainContext.Preference(target.Snapshot, index, recent: true).Label
+                        }).Where(item => item.Before != item.After).ToArray();
+                        if (changed.Length == 0) comparison.Children.Add(IntelligenceWidgets.Text("Adaptive preference labels match for these snapshots."));
+                        else IntelligenceWidgets.Table(comparison, changed.Select(item => new CenterRow(item.Context.ToString(), item.Before, item.After)),
+                            new[] { "Context", baseline.Name, target.Name }, height: 165);
+                    }
                     IntelligenceWidgets.Heading(comparison, "Lifetime counters");
                     IntelligenceWidgets.Table(comparison, BrainSnapshot.CounterNames.Select((name, index) => new CenterRow(name,
                         baseline.Snapshot.Counters[index].ToString("N0"), target.Snapshot.Counters[index].ToString("N0"))),

@@ -6,26 +6,6 @@ void count(uint32_t& value) {
     if (value < UINT32_MAX) ++value;
 }
 
-void countSample(uint16_t& value) {
-    if (value < UINT16_MAX) ++value;
-}
-
-template<typename T>
-Measurement<T> fresh(Measurement<T> sample, uint32_t now, uint32_t maximumAge) {
-    if (now - sample.measuredAtMs > maximumAge) sample.valid = false;
-    return sample;
-}
-}
-
-ContextInput makeLiveContext(uint32_t now, const EnvironmentState& movement, const TelemetrySnapshot& telemetry,
-                             bool receiverReporting) {
-    ContextInput input;
-    if (movement.gpsValid) input.movement = movement.mode;
-    input.radioActivity = fresh(telemetry.activity, now, 2500);
-    input.batteryPercent = fresh(telemetry.batteryPercent, now, 10000);
-    const auto coverage = fresh(telemetry.gpsCoveragePercent, now, 2500);
-    if (receiverReporting && coverage.valid) input.gpsFixFraction.set(coverage.value / 100.0f, coverage.measuredAtMs);
-    return input;
 }
 
 void LiveLearning::toggle() {
@@ -47,51 +27,39 @@ void LiveLearning::setMode(LearningMode mode) {
     touchedLearning |= learnsFromEvaluation(currentMode);
 }
 
-void LiveLearning::beginSession(uint32_t start, ContextKey context) {
+void LiveLearning::beginSession(uint32_t start, ContextKey context, OperatingProfile profile, uint32_t token) {
+    model.beginOuting();
+    sessionToken = token;
+    lastIntake = LearningDecision::WrongWindow;
     session = LiveLearningCounts{};
     lastEvent = LearningEvent{};
     lastEvaluationId = 0;
     active = true;
-    openWindow(start, context);
+    windowOpen = false;
+    openWindow(start, context, profile);
 }
 
-void LiveLearning::openWindow(uint32_t start, ContextKey context) {
-    if (!active) return;
+void LiveLearning::openWindow(uint32_t start, ContextKey context, OperatingProfile profile) {
+    if (!active || (lastEvaluationId && start - lastClosedEnd > INT32_MAX)) return;
+    // An empty opening may be replaced by a different profile at the exact same boundary.
+    if (windowOpen && (start != windowStart || profile == windowProfile)) return;
+    if (!windowOpen && lastEvaluationId && start == windowStart && profile == windowProfile) return;
     windowStart = start;
+    windowProfile = profile;
     windowContext = context;
     windowOpen = true;
     touchedLearning = learnsFromEvaluation(currentMode);
     modeChanged = false;
-    matchingSamples = changedSamples = unavailableSamples = 0;
 }
 
 void LiveLearning::endSession() {
     active = windowOpen = false;
 }
 
-void LiveLearning::observeContext(ContextKey context) {
-    if (!windowOpen || !touchedLearning || modeChanged) return;
-    if (!context.valid()) countSample(unavailableSamples);
-    else if (context.index != windowContext.index) countSample(changedSamples);
-    else countSample(matchingSamples);
-}
-
-LearningDecision LiveLearning::assess(const PerformanceEvaluation& evaluation, FailureAttribution attribution) {
+LearningDecision LiveLearning::assess(const PerformanceEvaluation& evaluation) {
     if (modeChanged || !learnsFromEvaluation(currentMode)) return LearningDecision::ModeChanged;
-    if (!evaluation.fullWindow || evaluation.reason != EvaluationEnd::Duration) return LearningDecision::Incomplete;
-    if (evaluation.rewardVersion != model.configuration().rewardVersion) return LearningDecision::IncompatibleReward;
-    if (evaluation.context.changes) return LearningDecision::ContextChanged;
-    if (!evaluation.sufficientEvidence || !evaluation.comparable ||
-        !(evaluation.confidence >= RewardConfig{}.minimumConfidence && evaluation.confidence <= 1))
-        return LearningDecision::InsufficientEvidence;
-    if (!windowContext.valid() || !lastEvent.evaluatedContext.valid()) return LearningDecision::ContextUnavailable;
-    if (windowContext.index != lastEvent.evaluatedContext.index) return LearningDecision::ContextChanged;
-    const uint32_t samples = uint32_t(matchingSamples) + changedSamples + unavailableSamples;
-    if (changedSamples >= 3 && changedSamples * 4u >= samples) return LearningDecision::ContextChanged;
-    if (unavailableSamples >= 3 && unavailableSamples * 4u >= samples) return LearningDecision::ContextUnavailable;
-    if (matchingSamples < 3) return LearningDecision::InsufficientEvidence;
-
-    switch (model.submit(evaluation, attribution)) {
+    if (evaluation.profile != windowProfile) return LearningDecision::ProfileMismatch;
+    switch (model.submit(evaluation, windowContext)) {
         case ExperienceResult::Learned: return LearningDecision::Accepted;
         case ExperienceResult::ReliabilityFailureRecorded: return LearningDecision::Negative;
         case ExperienceResult::InvalidContext: return LearningDecision::ContextUnavailable;
@@ -101,28 +69,59 @@ LearningDecision LiveLearning::assess(const PerformanceEvaluation& evaluation, F
         case ExperienceResult::InvalidProfile: return LearningDecision::InvalidProfile;
         case ExperienceResult::CounterSaturated: return LearningDecision::CounterSaturated;
         case ExperienceResult::Inconclusive: return LearningDecision::InsufficientEvidence;
+        case ExperienceResult::IncompatibleComposition: return LearningDecision::IncompatibleComposition;
+        case ExperienceResult::IncompatibleConfiguration: return LearningDecision::IncompatibleConfiguration;
+        case ExperienceResult::IncompatibleOutcome: return LearningDecision::IncompatibleOutcome;
+        case ExperienceResult::Incomplete: return LearningDecision::Incomplete;
+        case ExperienceResult::ContextChanged: return LearningDecision::ContextChanged;
+        case ExperienceResult::ExternalFailure: return LearningDecision::ExternalFailure;
     }
     return LearningDecision::InsufficientEvidence;
 }
 
-bool LiveLearning::process(const PerformanceEvaluation& evaluation, FailureAttribution attribution) {
-    if (!windowOpen || evaluation.sequence <= lastEvaluationId || evaluation.startMs != windowStart) return false;
+bool LiveLearning::process(const PerformanceEvaluation& evaluation) {
+    if (evaluation.sessionToken != sessionToken || !sessionToken) {
+        lastIntake = LearningDecision::WrongWindow;
+        return false;
+    }
+    if (!evaluation.sequence || lastEvaluationId == UINT32_MAX) {
+        lastIntake = LearningDecision::CounterSaturated;
+        return false;
+    }
+    if (evaluation.sequence <= lastEvaluationId) {
+        lastIntake = LearningDecision::DuplicateOutcome;
+        return false;
+    }
+    if (!windowOpen || evaluation.sequence != lastEvaluationId + 1 || evaluation.startMs != windowStart) {
+        lastIntake = LearningDecision::WrongWindow;
+        return false;
+    }
     lastEvaluationId = evaluation.sequence;
+    lastClosedEnd = evaluation.endMs;
     windowOpen = false;
-    if (!touchedLearning) return false;
+    if (!touchedLearning) {
+        lastIntake = LearningDecision::Disabled;
+        return false;
+    }
     lastEvent.evaluationId = evaluation.sequence;
     lastEvent.startMs = evaluation.startMs;
     lastEvent.endMs = evaluation.endMs;
     lastEvent.profile = evaluation.profile;
     lastEvent.mode = currentMode;
     lastEvent.startContext = windowContext;
-    lastEvent.evaluatedContext = model.classifyEvaluation(evaluation);
+    lastEvent.evaluatedContext = evaluation.context.closing;
     lastEvent.reward = evaluation.reward;
     lastEvent.confidence = evaluation.confidence;
     lastEvent.rewardVersion = evaluation.rewardVersion;
+    lastEvent.outcomeVersion = evaluation.outcomeVersion;
+    lastEvent.compositionId = evaluation.compositionId;
+    lastEvent.configurationId = evaluation.configurationId;
+    lastEvent.sessionToken = evaluation.sessionToken;
     lastEvent.reliability = evaluation.reliability;
     lastEvent.endReason = evaluation.reason;
-    lastEvent.decision = assess(evaluation, attribution);
+    lastEvent.evaluatedOutcome = evaluation.outcome;
+    lastEvent.attribution = evaluation.failure.primary.attribution;
+    lastEvent.decision = lastIntake = assess(evaluation);
     if (lastEvent.decision == LearningDecision::Accepted) {
         count(lifetime.successful);
         count(powerOn.successful);
@@ -165,9 +164,10 @@ const char* learningModeName(LearningMode mode) {
     return "MANUAL";
 }
 
-Recommendation LiveLearning::recommendForDecision(ContextKey context, uint8_t eligible) {
+Recommendation LiveLearning::recommendForDecision(ContextKey context, uint8_t eligible, uint32_t now) {
     if (currentMode != LearningMode::Shadow && currentMode != LearningMode::Autonomous) return Recommendation{};
-    const auto choice = model.recommend(context, eligible, currentMode == LearningMode::Autonomous);
+    model.noteActivity(context, now);
+    const auto choice = model.recommend(context, eligible);
     if (choice.reason == RecommendationReason::Exploration) count(bootExploration);
     if (choice.reason == RecommendationReason::Exploitation) count(bootExploitation);
     return choice;
@@ -180,6 +180,14 @@ const char* learningDecisionName(LearningDecision decision) {
         case LearningDecision::ModeChanged: return "mode_changed";
         case LearningDecision::Incomplete: return "incomplete";
         case LearningDecision::IncompatibleReward: return "incompatible_reward";
+        case LearningDecision::IncompatibleComposition: return "incompatible_composition";
+        case LearningDecision::IncompatibleConfiguration: return "incompatible_configuration";
+        case LearningDecision::IncompatibleOutcome: return "incompatible_outcome";
+        case LearningDecision::ExternalFailure: return "external_failure";
+        case LearningDecision::ProfileMismatch: return "profile_mismatch";
+        case LearningDecision::DuplicateOutcome: return "duplicate_outcome";
+        case LearningDecision::WrongWindow: return "wrong_window";
+        case LearningDecision::Disabled: return "learning_disabled";
         case LearningDecision::InsufficientEvidence: return "insufficient_evidence";
         case LearningDecision::ContextUnavailable: return "context_unavailable";
         case LearningDecision::ContextChanged: return "context_changed";

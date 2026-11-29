@@ -1,4 +1,5 @@
-#include "BrainStorage.h"
+#include "ContextFixtures.h"
+#include "MemoryBrainFiles.h"
 #include <stdio.h>
 
 #ifdef WADDLEBRAIN_CONSTEXPR_TESTS
@@ -9,110 +10,11 @@
 
 namespace {
 using namespace waddleBrain;
+using namespace contextFixtures;
+using brainFixtures::MemoryCard;
 constexpr char primary[] = "/WaddleBrain/brain.bin";
 constexpr char temporary[] = "/WaddleBrain/brain.tmp";
 constexpr char backup[] = "/WaddleBrain/brain.bak";
-
-TEST_FUNCTION bool equal(const char* left, const char* right) {
-    while (*left && *left == *right) { ++left; ++right; }
-    return *left == *right;
-}
-
-class MemoryCard final : public BrainFiles {
-public:
-    struct Slot { char path[64]{}; uint8_t bytes[brainFileBytes + 1]{}; size_t size = 0; };
-    int renameBudget = -1;
-    size_t writeBudget = 100000;
-    unsigned writeOpens = 0;
-    bool accessible = true;
-
-    TEST_FUNCTION Slot* find(const char* path) {
-        for (auto& file : files) if (*file.path && equal(file.path, path)) return &file;
-        return nullptr;
-    }
-
-    TEST_FUNCTION FilePresence presence(const char* path) override {
-        if (!accessible) return FilePresence::Error;
-        return find(path) ? FilePresence::Present : FilePresence::Missing;
-    }
-
-    TEST_FUNCTION bool directory(const char*) override { return accessible; }
-
-    TEST_FUNCTION bool open(const char* path, bool writing) override {
-        if (!accessible || stream) return false;
-        stream = find(path);
-        if (writing) {
-            if (stream) { stream = nullptr; return false; }
-            for (auto& file : files) {
-                if (*file.path) continue;
-                stream = &file;
-                name(file, path);
-                file.size = 0;
-                ++writeOpens;
-                break;
-            }
-        }
-        position = 0;
-        return stream != nullptr;
-    }
-
-    TEST_FUNCTION size_t read(uint8_t* output, size_t count) override {
-        if (!stream) return 0;
-        const size_t available = stream->size - position;
-        const size_t read = count < available ? count : available;
-        for (size_t i = 0; i < read; ++i) output[i] = stream->bytes[position++];
-        return read;
-    }
-
-    TEST_FUNCTION bool write(const uint8_t* source, size_t count) override {
-        if (!stream || position + count > sizeof(stream->bytes)) return false;
-        const size_t copy = count < writeBudget ? count : writeBudget;
-        for (size_t i = 0; i < copy; ++i) stream->bytes[position++] = source[i];
-        stream->size = position;
-        writeBudget -= copy;
-        return copy == count;
-    }
-
-    TEST_FUNCTION bool close() override {
-        stream = nullptr;
-        return accessible;
-    }
-
-    TEST_FUNCTION bool rename(const char* from, const char* to) override {
-        if (renameBudget == 0 || presence(to) != FilePresence::Missing) return false;
-        auto* slot = find(from);
-        if (!slot) return false;
-        if (renameBudget > 0) --renameBudget;
-        name(*slot, to);
-        return true;
-    }
-
-    TEST_FUNCTION bool remove(const char* path) override {
-        if (auto* slot = find(path)) {
-            slot->path[0] = 0;
-            return true;
-        }
-        return false;
-    }
-
-    TEST_FUNCTION bool copy(const char* from, const char* to) {
-        const auto* slot = find(from);
-        if (!slot || !open(to, true)) return false;
-        const bool written = write(slot->bytes, slot->size);
-        return close() && written;
-    }
-
-private:
-    Slot files[12]{};
-    Slot* stream = nullptr;
-    size_t position = 0;
-
-    static TEST_FUNCTION void name(Slot& file, const char* path) {
-        size_t i = 0;
-        while (path[i] && i + 1 < sizeof(file.path)) { file.path[i] = path[i]; ++i; }
-        file.path[i] = 0;
-    }
-};
 
 TEST_FUNCTION uint16_t version() { return RewardConfig{}.version; }
 
@@ -123,29 +25,34 @@ TEST_FUNCTION bool experience(LiveLearning& learning, uint32_t start, float rewa
     context.radioActivity.set(RadioActivity::Moderate, start);
     context.batteryPercent.set(85, start);
     context.gpsFixFraction.set(.95f, start);
-    const auto key = learning.engine().classify(context);
-    learning.beginSession(start, key);
-    for (int i = 0; i < 4; ++i) learning.observeContext(key);
+    const auto key = testContext(context);
+    const auto profile = OperatingProfile::Economy;
+    learning.beginSession(start, key, profile);
     PerformanceEvaluation evaluation;
     evaluation.sequence = 1;
     evaluation.startMs = start;
     evaluation.endMs = start + 60000;
-    evaluation.profile = OperatingProfile::Economy;
+    evaluation.profile = profile;
     evaluation.reason = EvaluationEnd::Duration;
     evaluation.context.movement = context.movement;
     evaluation.context.activity = context.radioActivity;
     evaluation.context.batteryPercent = context.batteryPercent;
     evaluation.context.gpsFixFraction = context.gpsFixFraction;
+    evaluatedIn(evaluation.context, context);
     evaluation.raw.gpsSentences = 60;
     evaluation.raw.gpsLiveMs = 60000;
     evaluation.reward.set(reward);
     evaluation.confidence = .7f;
     evaluation.rewardVersion = version();
+    fixedRewardComposition(evaluation, reward);
     evaluation.reliability = negative ? ReliabilityConstraint::Failed : ReliabilityConstraint::Passed;
     evaluation.fullWindow = evaluation.sufficientEvidence = evaluation.comparable = true;
     evaluation.suitableForLearning = !negative;
-    const auto attribution = negative ? FailureAttribution::ConfirmedForProfile : FailureAttribution::Unconfirmed;
-    const bool processed = learning.process(evaluation, attribution) && !learning.process(evaluation, attribution);
+    if (negative) {
+        terminalOutcome(evaluation);
+        evaluation.failure.primary = isolatedFault(evaluation.endMs, FailureType::InternalQueue);
+    }
+    const bool processed = learning.process(evaluation) && !learning.process(evaluation);
     const auto decision = learning.event().decision;
     learning.endSession();
     return processed && decision == (negative ? LearningDecision::Negative : LearningDecision::Accepted);
@@ -185,10 +92,17 @@ TEST_FUNCTION bool restartRoundTrip() {
         next.totalTransitions() != 1 || next.totalWaddles() != 1 || next.bootWaddles() ||
         next.hasSavedThisBoot() || restored.engine().statistics().explorationRecommendations !=
         learning.engine().statistics().explorationRecommendations) return false;
+    const auto& previous = learning.engine().inspect(key, OperatingProfile::Economy)->adaptive;
+    const auto& saved = restored.engine().inspect(key, OperatingProfile::Economy)->adaptive;
+    if (saved.mean != previous.mean || saved.moment != previous.moment || saved.weightSquares != previous.weightSquares ||
+        saved.outingSquares != previous.outingSquares || saved.samples != 2 || saved.age != restoredEvidenceAge ||
+        saved.outingWeight != 0) return false;
     if (!experience(restored, 180000, .625f) || restored.totals().accepted() != 3 ||
         restored.powerOnCounts().accepted() != 1) return false;
     const auto* updated = restored.engine().inspect(key, OperatingProfile::Economy);
-    return updated->experiences == 3 && updated->estimatedReward == .5f;
+    return updated->experiences == 3 && updated->estimatedReward == .5f && updated->measured == 3 &&
+        updated->outings == 3 && updated->largestOuting == 1 && updated->variance() > .20f &&
+        updated->adaptive.samples == 3 && updated->adaptive.age == 0 && updated->adaptive.mean < .80f;
 }
 
 TEST_FUNCTION bool attemptsAndMissingSD() {
@@ -289,6 +203,159 @@ TEST_FUNCTION bool backupRecoveryAndIncompatiblePreservation() {
         readBrain(incompatible, "/WaddleBrain/Keep00.bin", version() + 1).generation == 99;
 }
 
+TEST_FUNCTION void refreshChecksum(MemoryCard::Slot& slot) {
+    uint32_t crc = UINT32_MAX;
+    for (size_t i = 0; i < slot.size; ++i) {
+        if (i >= 32 && i < 36) continue;
+        crc ^= slot.bytes[i];
+        for (int bit = 0; bit < 8; ++bit) crc = crc & 1u ? (crc >> 1) ^ 0xEDB88320u : crc >> 1;
+    }
+    for (unsigned i = 0; i < 4; ++i) slot.bytes[32 + i] = (~crc >> (i * 8)) & 0xFF;
+}
+
+TEST_FUNCTION void useLegacyLayout(MemoryCard::Slot& slot, uint8_t layout = 1) {
+    slot.bytes[4] = layout;
+    const size_t payload = layout == 1 ? legacyBrainPayloadBytes :
+        layout == 2 ? priorBrainPayloadBytes : statisticalBrainPayloadBytes;
+    for (unsigned i = 0; i < 4; ++i) slot.bytes[20 + i] = (payload >> (i * 8)) & 0xFF;
+    const size_t oldHead = brainHeaderBytes + brainIdentityBytes + brainHistoryBytes;
+    const size_t convertedHead = layout == 1 ? oldHead - brainIdentityBytes : oldHead;
+    if (layout == 1)
+        for (size_t i = brainHeaderBytes; i < convertedHead; ++i) slot.bytes[i] = slot.bytes[i + brainIdentityBytes];
+    const size_t entryBytes = layout == 3 ? statisticalBrainEntryBytes : 8;
+    for (uint16_t entry = 0; entry < contextActionCount; ++entry)
+        for (uint8_t byte = 0; byte < entryBytes; ++byte)
+            slot.bytes[convertedHead + entry * entryBytes + byte] = slot.bytes[oldHead + entry * brainEntryBytes + byte];
+    slot.size = brainHeaderBytes + payload;
+    refreshChecksum(slot);
+}
+
+TEST_FUNCTION bool stage8EMigrationDoesNotInventRecentEvidence() {
+    MemoryCard card;
+    LiveLearning learned, restored;
+    BrainStorage storage, migrated;
+    if (!experience(learned, 0, .75f) || !experience(learned, 60000, 0, true) ||
+        !storage.execute(BrainCommand::Save, false, true, 120000, card, learned)) return false;
+    auto& original = *card.find(primary);
+    useLegacyLayout(original, 3);
+    if (!migrated.load(card, restored) || !sameTable(learned, restored)) return false;
+    const auto key = learned.event().startContext;
+    const auto* entry = restored.engine().inspect(key, OperatingProfile::Economy);
+    if (entry->estimatedReward != .375f || entry->measured != 2 || entry->outings != 2 ||
+        entry->largestOuting != 1 || entry->variance() != .28125f ||
+        entry->adaptive.samples || entry->adaptive.variance() >= 0) return false;
+    if (!experience(restored, 120000, .5f) || entry->adaptive.samples != 1 || entry->adaptive.mean != .5f ||
+        entry->measured != 3 || entry->outings != 3) return false;
+    migrated.markDirty(180000);
+    if (!migrated.execute(BrainCommand::Save, false, true, 180000, card, restored) ||
+        card.find(backup)->size != brainHeaderBytes + statisticalBrainPayloadBytes) return false;
+    auto& corrupt = *card.find(primary);
+    const size_t arm = brainHeaderBytes + brainIdentityBytes + brainHistoryBytes + key.index * profileCount * brainEntryBytes;
+    corrupt.bytes[arm + 47] = 1;
+    refreshChecksum(corrupt);
+    return readBrain(card, primary, version()).state == BrainSlot::Corrupt;
+}
+
+TEST_FUNCTION bool archivePreMigrationGenerationAfterRotation() {
+    for (uint8_t layout = 1; layout <= 3; ++layout) {
+        MemoryCard card;
+        LiveLearning source, restored;
+        BrainStorage initial, storage;
+        if (!experience(source, 0, .75f) ||
+            !initial.execute(BrainCommand::Save, false, true, 60000, card, source)) return false;
+        useLegacyLayout(*card.find(primary), layout);
+        const auto original = *card.find(primary);
+        if (!storage.load(card, restored) || restored.mode() != LearningMode::Manual) return false;
+        for (uint32_t i = 1; i <= 4; ++i) {
+            storage.waddleCompleted(60000 + i);
+            if (!storage.execute(BrainCommand::Save, false, true, 60000 + i, card, restored) ||
+                storage.generation() != i + 1) return false;
+        }
+        auto* archived = card.find("/WaddleBrain/Keep00.bin");
+        if (!archived || archived->size != original.size ||
+            readBrain(card, archived->path, version()).format != layout) return false;
+        for (size_t i = 0; i < archived->size; ++i) if (archived->bytes[i] != original.bytes[i]) return false;
+        if (!sameTable(source, restored)) return false;
+    }
+    return true;
+}
+
+TEST_FUNCTION bool legacyContextArchivesWithoutTraining() {
+    MemoryCard card;
+    BrainSnapshot empty;
+    if (!writeBrain(card, primary, 1, 4, empty.entries, empty.history)) return false;
+    auto* slot = card.find(primary);
+    slot->bytes[8] = 1; // Original outcome semantics.
+    slot->bytes[12] = 1; // Legacy context schema.
+    useLegacyLayout(*slot);
+    const auto original = *slot;
+    LiveLearning learning;
+    BrainStorage storage;
+    if (storage.load(card, learning) || storage.status() != BrainStatus::Incompatible ||
+        learning.mode() != LearningMode::Manual ||
+        !card.copy(primary, brainImport) ||
+        storage.execute(BrainCommand::Import, false, true, 0, card, learning) ||
+        learning.engine().statistics().experiences != 0) return false;
+    if (!storage.execute(BrainCommand::Save, false, true, 0, card, learning) ||
+        readBrain(card, primary, version()).state != BrainSlot::Valid) return false;
+    const auto* archived = card.find("/WaddleBrain/Keep00.bin");
+    if (!archived || archived->size != original.size) return false;
+    for (size_t i = 0; i < archived->size; ++i) if (archived->bytes[i] != original.bytes[i]) return false;
+    return true;
+}
+
+TEST_FUNCTION bool priorOutcomeWithCurrentRewardAndContextArchives() {
+    MemoryCard card;
+    BrainSnapshot empty;
+    if (!writeBrain(card, primary, version(), 4, empty.entries, empty.history)) return false;
+    auto* slot = card.find(primary);
+    slot->bytes[8] = 1; // Stage 8B uses Reward V2, context 2, and the old outcome semantics.
+    useLegacyLayout(*slot);
+    const auto original = *slot;
+    LiveLearning learning;
+    BrainStorage storage;
+    if (storage.load(card, learning) || storage.status() != BrainStatus::Incompatible ||
+        !storage.execute(BrainCommand::Save, false, true, 0, card, learning)) return false;
+    const auto* archived = card.find("/WaddleBrain/Keep00.bin");
+    if (!archived || archived->size != original.size ||
+        readBrain(card, primary, version()).generation != 1) return false;
+    for (size_t i = 0; i < archived->size; ++i) if (archived->bytes[i] != original.bytes[i]) return false;
+    return true;
+}
+
+TEST_FUNCTION bool stage8DKnowledgePreservedAndUnknownContractArchived() {
+    MemoryCard card;
+    LiveLearning learned;
+    BrainStorage storage;
+    if (!experience(learned, 0, .75f) || !experience(learned, 60000, 0, true) ||
+        !storage.execute(BrainCommand::Save, false, true, 120000, card, learned)) return false;
+    useLegacyLayout(*card.find(primary), 2);
+    LiveLearning restored;
+    BrainStorage upgraded;
+    if (!upgraded.load(card, restored) || !sameTable(learned, restored) || restored.totals().negative != 1 ||
+        restored.mode() != LearningMode::Manual || restored.engine().table()[0].measured) return false;
+    for (const auto& entry : restored.engine().table())
+        if (entry.measured || entry.outings || entry.variance() >= 0) return false;
+    upgraded.markDirty(120001);
+    if (!upgraded.execute(BrainCommand::Save, false, true, 120001, card, restored) ||
+        card.find(primary)->size != brainFileBytes || card.find(backup)->size != brainHeaderBytes + priorBrainPayloadBytes)
+        return false;
+    auto& incompatible = *card.find(primary);
+    incompatible.bytes[brainHeaderBytes + 4] ^= 4;
+    refreshChecksum(incompatible);
+    const auto copy = incompatible;
+    if (readBrain(card, primary, version()).state != BrainSlot::Incompatible) return false;
+    BrainStorage recovered;
+    LiveLearning model;
+    if (!recovered.load(card, model) || !sameTable(learned, model)) return false;
+    recovered.markDirty(120002);
+    if (!recovered.execute(BrainCommand::Save, false, true, 120002, card, model)) return false;
+    const auto* archived = card.find("/WaddleBrain/Keep00.bin");
+    if (!archived || archived->size != copy.size) return false;
+    for (size_t i = 0; i < copy.size; ++i) if (copy.bytes[i] != archived->bytes[i]) return false;
+    return true;
+}
+
 TEST_FUNCTION bool exportImportBackupAndReset() {
     MemoryCard card;
     BrainStorage storage;
@@ -296,7 +363,7 @@ TEST_FUNCTION bool exportImportBackupAndReset() {
     if (!experience(learning, 0, .5f)) return false;
     storage.markDirty(60000);
     if (!storage.execute(BrainCommand::Export, true, true, 60000, card, learning) ||
-        !equal(storage.lastExport(), "Brain000.bin") || !storage.dirty() ||
+        !brainFixtures::equal(storage.lastExport(), "Brain000.bin") || !storage.dirty() ||
         !card.copy("/WaddleBrain/Exports/Brain000.bin", brainImport)) return false;
     if (!experience(learning, 60000, .75f)) return false;
     storage.markDirty(120000);
@@ -328,14 +395,19 @@ TEST_FUNCTION bool exportImportBackupAndReset() {
 }
 }
 
-static_assert(sizeof(waddleBrain::BrainStorage) < 2850, "Use a single bounded brain staging area");
+static_assert(sizeof(waddleBrain::BrainStorage) < 18500, "Use a single bounded brain staging area");
 
 #define BRAIN_TESTS(check) \
     check(restartRoundTrip) \
+    check(stage8EMigrationDoesNotInventRecentEvidence) \
+    check(archivePreMigrationGenerationAfterRotation) \
     check(attemptsAndMissingSD) \
     check(codecRejectsBadFiles) \
     check(interruptedWritesRecover) \
     check(backupRecoveryAndIncompatiblePreservation) \
+    check(legacyContextArchivesWithoutTraining) \
+    check(stage8DKnowledgePreservedAndUnknownContractArchived) \
+    check(priorOutcomeWithCurrentRewardAndContextArchives) \
     check(exportImportBackupAndReset)
 
 #ifdef WADDLEBRAIN_CONSTEXPR_TESTS

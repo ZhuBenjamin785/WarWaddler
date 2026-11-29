@@ -7,7 +7,7 @@ enum class AutoOutcome : uint8_t { Held, Queued, Applied, Blocked, Cancelled, Ma
 enum class AutoReason : uint8_t {
     Waiting, Exploring, Exploiting, ConservativeFallback, AlreadyActive, Dwell, InsufficientImprovement,
     Restricted, Stale, Busy, RequestRejected, RequestExpired, TransitionApplied, ManualOverride,
-    ModeExit, SessionEnded, RecordingFault, NoSafeProfile, ReliabilityFallback
+    ModeExit, SessionEnded, RecordingFault, NoSafeProfile, ReliabilityFallback, ServiceDeadline
 };
 
 struct AutonomousConfig {
@@ -45,11 +45,12 @@ public:
     void noteActualTransition(uint32_t now) { lastTransition = now; }
     bool linkEvaluation(uint32_t start, uint32_t id);
     void signalRecordingFault() { if (enabled && activeSession) recordingFault = true; }
-    bool observeFailure(const PerformanceEvaluation& evaluation, FailureAttribution attribution);
+    bool observeFailure(const PerformanceEvaluation& evaluation);
     bool needsSafetyFallback(uint32_t now, OperatingProfile active) const;
 
     uint32_t dwellRemaining(uint32_t now) const;
     uint8_t restrictedProfiles(uint32_t now) const;
+    void expireFailureHistory(uint32_t now);
     bool pending() const { return current.outcome == AutoOutcome::Queued; }
     bool faulted() const { return recordingFault; }
     bool running() const { return enabled && activeSession; }

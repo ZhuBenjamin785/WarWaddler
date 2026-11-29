@@ -33,9 +33,9 @@ namespace SignalRoute
             string one = Path.Combine(work, "brain.bin");
             string two = Path.Combine(work, "Exports", "Brain001.bin");
             string wrong = Path.Combine(work, "brain.bak");
-            MakeSnapshot(one, 1, 1, 6);
-            MakeSnapshot(two, 2, 1, 7);
-            MakeSnapshot(wrong, 1, 2, 6);
+            MakeSnapshot(one, 1, 2, 6);
+            MakeSnapshot(two, 2, 2, 7);
+            MakeSnapshot(wrong, 1, 3, 6);
             Write(Path.Combine(card, "R0000002.CSV"), Survey.LegacyHeader, "500,40,-74,1111111111111111,2,-42");
             Write(Path.Combine(card, "legacy.csv"), Survey.LegacyHeader, "100,40,-74,2222222222222222,2,-48");
             File.WriteAllText(Path.Combine(card, "unknown.csv"), "unsupported,header\n123,456\n");
@@ -111,7 +111,7 @@ namespace SignalRoute
             Check(correct.Snapshot.Valid && correct.Snapshot.Actions[0].Count == 3 && correct.Snapshot.Actions[0].Estimate == 0 &&
                 correct.Snapshot.Actions[3].Reward == "UNTRAINED" && correct.Snapshot.Counters[0] == 9 &&
                 Math.Abs(correct.Snapshot.Coverage - 3 / 324.0) < 0.000001, "brain codec trained zero, version, counters, coverage");
-            Check(BrainContext.Preference(correct.Snapshot, 0).Profile == 1 &&
+            Check(BrainContext.Preference(correct.Snapshot, 0).Label == "Limited evidence" &&
                 BrainContext.Preference(correct.Snapshot, 1).Label == "UNTRAINED", "supported preference and cold start");
             Check(unsupported.Snapshot.Integrity == BrainIntegrity.Incompatible &&
                 BrainSnapshot.Read(corrupt).Integrity == BrainIntegrity.Corrupt &&
@@ -124,9 +124,9 @@ namespace SignalRoute
             string shortPath = Path.Combine(sandbox, "short.bin");
             File.WriteAllBytes(shortPath, File.ReadAllBytes(one).Take(50).ToArray());
             Check(!BrainSnapshot.Read(shortPath).Valid, "truncated brain rejected");
-            MakeSnapshot(shortPath, 1, 1, 6, invalidScore: true);
+            MakeSnapshot(shortPath, 1, 2, 6, invalidScore: true);
             Check(!BrainSnapshot.Read(shortPath).Valid, "valid CRC cannot admit an invalid learned score");
-            MakeSnapshot(shortPath, 1, 1, 6, invalidCount: true);
+            MakeSnapshot(shortPath, 1, 2, 6, invalidCount: true);
             Check(!BrainSnapshot.Read(shortPath).Valid, "valid CRC cannot admit mismatched counters");
 
             byte[] exact = File.ReadAllBytes(one);
@@ -197,12 +197,126 @@ namespace SignalRoute
             cancel.Dispose();
             Check(cancelled, "cancellable importer");
 
-            var demo = Survey.LoadFile(Path.Combine(repo, "windows", "demo.csv"));
+            var legacyPath = Path.Combine(sandbox, "stage8a-legacy.bin");
+            MakeSnapshot(legacyPath, 4, 1, 6, context: BrainSnapshot.LegacyContextVersion);
+            var legacyBrain = BrainSnapshot.Read(legacyPath);
+            Check(legacyBrain.Valid && !legacyBrain.CanRestore && correct.Snapshot.CanRestore &&
+                !IntelligenceWindow.ComparisonRows(legacyBrain, correct.Snapshot).Any(),
+                "schema 1 brain stays readable and separate from current brains");
+            var schemaSession = new WaddleSession("RSYNTH1");
+            const string fields = "context_version,opening_context,closing_context,stable_context,context_reasons,context_gps_band";
+            var schemaFields = fields.Split(',').Select((field, i) => new { field, i }).ToDictionary(entry => entry.field, entry => entry.i);
+            var schemaRow = new DiagnosticRow(schemaSession, IntelligenceKind.E, schemaFields,
+                "2,17,17,1,0,High".Split(','), 60000, 1);
+            var unknownRow = new DiagnosticRow(schemaSession, IntelligenceKind.E, schemaFields,
+                "2,108,17,0,0,High".Split(','), 60000, 2);
+            var invalidVersion = new DiagnosticRow(schemaSession, IntelligenceKind.E, schemaFields,
+                "bad,17,17,1,0,High".Split(','), 60000, 3);
+            Check(schemaRow.ContextSchema == 2 && schemaRow.OwnContext.Index == 17 &&
+                unknownRow.OwnContext.Index < 0 && !unknownRow.Eligible &&
+                invalidVersion.ContextSchema == 0 && invalidVersion.OwnContext.Index < 0,
+                "schema 2 uses recorded opening context and preserves invalid evidence");
+
+
+            RewardV2Checks(correct.Snapshot);
+            FailureChecks(correct.Snapshot);
+            IntegrityChecks(correct.Snapshot);
+            EvidenceChecks();
+            AdaptiveChecks();
+            Survey demo;
+            using (var source = new StringReader(Survey.LegacyHeader + "\n" +
+                "100,12.3,45.6,1111111111111111,1,-55\n" +
+                "300,,,2222222222222222,6,-67\n" +
+                "500,12.301,45.601,1111111111111111,1,-52\n"))
+                demo = Survey.Load(source);
             Check(demo.Networks.Count > 0 && demo.WithGpsInterpolation(15000).Networks.Count == demo.Networks.Count,
                 "legacy map and GPS filtering entry points");
             UserDataMigration();
+            DuckProfiles();
             VisualSmoke(library, imported, view);
-            Console.WriteLine("Passed {0} Stage 7 checks.", passed);
+            Console.WriteLine("Passed {0} Windows regression checks.", passed);
+        }
+
+        private static byte[] DuckSnapshot(uint revision, string name, uint captured, ulong id)
+        {
+            byte[] bytes = new byte[172];
+            Array.Copy(System.Text.Encoding.ASCII.GetBytes("WWLF"), bytes, 4);
+            bytes[4] = 1; bytes[6] = 172;
+            Array.Copy(BitConverter.GetBytes(revision), 0, bytes, 8, 4);
+            Array.Copy(BitConverter.GetBytes(id), 0, bytes, 16, 8);
+            Array.Copy(BitConverter.GetBytes(100000ul), 0, bytes, 24, 8);
+            Array.Copy(BitConverter.GetBytes(7200ul), 0, bytes, 32, 8);
+            Array.Copy(BitConverter.GetBytes(2200000ul), 0, bytes, 40, 8);
+            Array.Copy(BitConverter.GetBytes(1800000ul), 0, bytes, 48, 8);
+            Array.Copy(BitConverter.GetBytes(95000ul), 0, bytes, 80, 8);
+            Array.Copy(BitConverter.GetBytes(1800000ul), 0, bytes, 88, 8);
+            Array.Copy(BitConverter.GetBytes(1780000000u), 0, bytes, 96, 4);
+            Array.Copy(BitConverter.GetBytes(1780100000u), 0, bytes, 100, 4);
+            Array.Copy(BitConverter.GetBytes(3600u), 0, bytes, 104, 4);
+            bytes[108] = 3; bytes[112] = 2; bytes[116] = 1; bytes[120] = 14; bytes[124] = 90; bytes[128] = 1;
+            bytes[132] = 7; bytes[136] = 4; bytes[140] = 1;
+            Array.Copy(BitConverter.GetBytes(captured), 0, bytes, 144, 4);
+            Array.Copy(BitConverter.GetBytes(-4), 0, bytes, 148, 4);
+            bytes[152] = 18; bytes[153] = 7; bytes[154] = 0; bytes[155] = (byte)name.Length;
+            Array.Copy(System.Text.Encoding.ASCII.GetBytes(name), 0, bytes, 156, name.Length);
+            uint crc = UInt32.MaxValue;
+            for (int i = 0; i < bytes.Length; ++i)
+            {
+                if (i >= 12 && i < 16) continue;
+                uint next = (crc ^ bytes[i]) & 255;
+                for (int bit = 0; bit < 8; ++bit) next = (next >> 1) ^ ((next & 1) == 0 ? 0u : 0xedb88320u);
+                crc = (crc >> 8) ^ next;
+            }
+            Array.Copy(BitConverter.GetBytes(~crc), 0, bytes, 12, 4);
+            return bytes;
+        }
+
+        private static void DuckProfiles()
+        {
+            string previous = Environment.GetEnvironmentVariable("WARWADDLER_DATA_DIR");
+            try
+            {
+                Environment.SetEnvironmentVariable("WARWADDLER_DATA_DIR", Folder("duck-profile-data"));
+                string card = Folder("WaddleLife");
+                string path = Path.Combine(card, "Duck000.wdl");
+                var bytes = DuckSnapshot(1, "Noodle", 1780200000u, 31);
+                File.WriteAllBytes(path, bytes);
+                var first = DuckProfile.Import(path);
+                Check(first.Name == "Noodle" && first.Food == -4 && first.Mood == "Grateful" && first.Walking == 1800000ul &&
+                    first.Completed == 3 && first.Meaningful == 2 && first.Interrupted == 1 && first.Achievements.Single() == "First Waddle",
+                    "duck snapshot displays original history, recent food and milestone");
+                Check(DuckProfile.Age(first.Adoption, first.Captured) == "2 days" &&
+                    DuckProfile.Age(first.Adoption, 0) == "Unavailable" && DuckProfile.Utc(0) == "Unavailable",
+                    "duck snapshot labels unknown UTC and computes calendar age at capture");
+                DuckProfile.Import(path);
+                Check(Directory.GetFiles(DuckProfile.Library, "*.wdl").Length == 1 &&
+                    DuckProfile.Saved().Single().Fed == 14, "reimporting the same duck snapshot preserves counts");
+                string second = Path.Combine(card, "Duck001.wdl");
+                File.WriteAllBytes(second, DuckSnapshot(2, "Puddle", 0, 31));
+                DuckProfile.Import(second);
+                DuckProfile.Import(path);
+                Check(DuckProfile.Saved().Single().Generation == 2 && DuckProfile.Saved().Single().Name == "Puddle" &&
+                    Directory.GetFiles(DuckProfile.Library, "*.wdl").Length == 2, "renaming keeps the same identity and older exports cannot rewind it");
+                File.WriteAllBytes(second, DuckSnapshot(2, "Other", 0, 31));
+                bool conflict = false;
+                try { DuckProfile.Import(second); } catch (InvalidDataException) { conflict = true; }
+                bytes[152] ^= 1;
+                bool invalid = false;
+                try { DuckProfile.Parse(bytes); } catch (InvalidDataException) { invalid = true; }
+                File.WriteAllBytes(Path.Combine(DuckProfile.Library, "broken.wdl"), bytes);
+                Check(conflict && invalid && DuckProfile.Saved().Single().Name == "Puddle",
+                    "invalid files and revision collisions cannot replace a verified duck snapshot");
+                var window = new DuckProfileWindow();
+                var content = (FrameworkElement)window.Content;
+                content.Measure(new Size(420, 360));
+                content.Arrange(new Rect(0, 0, 420, 360));
+                var image = new RenderTargetBitmap(420, 360, 96, 96, PixelFormats.Pbgra32);
+                image.Render(content);
+                window.Close();
+                Check(image.PixelWidth == 420, "Duck Profile renders at its compact window size");
+                Check(!Directory.Exists(UserStorage.Intelligence), "duck imports use a separate library from WaddleBrain");
+            }
+            finally { Environment.SetEnvironmentVariable("WARWADDLER_DATA_DIR", previous); }
         }
 
         private static void UserDataMigration()
@@ -287,6 +401,195 @@ namespace SignalRoute
             Check(rendered == 14, "all seven WPF sections render at minimum and desktop sizes");
         }
 
+        private static void RewardV2Checks(BrainSnapshot current)
+        {
+            var legacyPath = Path.Combine(sandbox, "stage8a-reward1-context2.bin");
+            MakeSnapshot(legacyPath, 8, 1, 6);
+            var historical = BrainSnapshot.Read(legacyPath);
+            Check(historical.Valid && !historical.CanRestore && current.CanRestore && !BrainSnapshot.Comparable(historical, current),
+                "Reward V1 context-2 brain remains viewable and separate");
+
+            var session = new WaddleSession("R0000012");
+            string header = Header(IntelligenceKind.E);
+            var columns = header.Split(',').Select((name, i) => new { name, i }).ToDictionary(entry => entry.name, entry => entry.i);
+            string complete = Row(header, "session_id=R0000012", "start_elapsed_ms=0", "end_elapsed_ms=60000", "duration_ms=60000",
+                "operating_profile=Balanced", "context_version=2", "opening_context=35", "closing_context=35", "stable_context=1",
+                "reward_version=2", "reliability=1", "survey_adequacy=1", "resource_efficiency=0.5", "processing_health=1",
+                "effective_reliability_weight=0.35", "effective_survey_adequacy_weight=0.30", "effective_resource_efficiency_weight=0.25",
+                "effective_processing_health_weight=0.10", "contributor_mask=15", "reward=0.875",
+                "reliability_constraint=PASS", "full_window=1", "sufficient_evidence=1", "comparable=1", "suitable_for_learning=1",
+                "wifi_opportunities=10", "ble_opportunities=10", "wifi_uncovered_ms=0", "ble_uncovered_ms=0",
+                "radio_busy_ms=36000", "display_frames=600", "evaluation_rejection=eligible");
+            var evaluated = new DiagnosticRow(session, IntelligenceKind.E, columns, complete.Split(','), 60000, 1);
+            var altered = new DiagnosticRow(session, IntelligenceKind.E, columns, complete.Replace(",0.35,", ",0.34,").Split(','), 120000, 2);
+            var incomplete = new DiagnosticRow(session, IntelligenceKind.E, columns, complete.Replace(",15,", ",7,").Split(','), 180000, 3);
+            var inflated = new DiagnosticRow(session, IntelligenceKind.E, columns, complete.Replace(",0.875,", ",0.980,").Split(','), 240000, 4);
+            var describe = typeof(IntelligenceWindow).GetMethod("Describe", BindingFlags.Static | BindingFlags.NonPublic);
+            var details = (string)describe.Invoke(null, new object[] { evaluated });
+            Check(details.Contains("wifi opportunities 10") && details.Contains("resource efficiency 0.500") &&
+                details.Contains("reward version 2") && details.Contains("evaluation eligible") &&
+                evaluated.Eligible && evaluated.RewardGroup.StartsWith("Reward 2", StringComparison.Ordinal) &&
+                evaluated.UInt("wifi_opportunities") == 10 && evaluated.Score("resource_efficiency") == 0.5 &&
+                !altered.Eligible && !incomplete.Eligible && !inflated.Eligible, "Reward V2 composition, proxies and aggregate validation");
+            string learningHeader = Header(IntelligenceKind.L);
+            var learningColumns = learningHeader.Split(',').Select((name, i) => new { name, i }).ToDictionary(entry => entry.name, entry => entry.i);
+            string outcome = Row(learningHeader, "session_id=R0000012", "evaluation_id=1", "elapsed_ms=60000", "evaluation_start_ms=0",
+                "operating_profile=Balanced", "context_version=2", "start_context=35", "outcome=accepted", "reward_version=2", "reward=0.875");
+            var learned = new DiagnosticRow(session, IntelligenceKind.L, learningColumns, outcome.Split(','), 60000, 1);
+            var unlinked = new DiagnosticRow(session, IntelligenceKind.L, learningColumns, outcome.Split(','), 120000, 2);
+            session.Logs[IntelligenceKind.E] = new List<DiagnosticRow> { evaluated };
+            session.Logs[IntelligenceKind.L] = new List<DiagnosticRow> { learned, unlinked };
+            session.Index();
+            Check(IntelligenceView.Accepted(learned) && !IntelligenceView.Accepted(unlinked),
+                "Reward V2 analytics requires a comparable linked evaluation");
+        }
+
+        private static void FailureChecks(BrainSnapshot current)
+        {
+            string archive = Path.Combine(sandbox, "stage8b-outcome-1.bin");
+            MakeSnapshot(archive, 13, 2, 6, outcomes: 1);
+            var old = BrainSnapshot.Read(archive);
+            Check(old.Valid && !old.CanRestore && current.CanRestore && !BrainSnapshot.Comparable(old, current),
+                "Stage 8B Reward V2 brains remain viewable with their original outcome semantics");
+
+            const string sessionId = "R0000013";
+            var session = new WaddleSession(sessionId);
+            var evaluations = new List<DiagnosticRow>();
+            var experiences = new List<DiagnosticRow>();
+            var header = Header(IntelligenceKind.E);
+            var columns = header.Split(',').Select((name, i) => new { name, i }).ToDictionary(item => item.name, item => item.i);
+            var learnHeader = Header(IntelligenceKind.L);
+            var learnColumns = learnHeader.Split(',').Select((name, i) => new { name, i }).ToDictionary(item => item.name, item => item.i);
+            for (uint id = 1; id <= 3; ++id)
+            {
+                bool complete = id == 1, terminal = id == 2;
+                uint start = (id - 1) * 60000, end = complete ? 60000u : 120000u;
+                string outcome = complete ? "complete_v2" : terminal ? "terminal_failure" : "unscored";
+                string attribution = complete ? "none" : terminal ? "confirmed_profile" : "external";
+                string reward = complete ? "0.95" : terminal ? "0" : "N/A";
+                string mode = complete ? "full" : terminal ? "terminal_failure" : "interrupted";
+                var source = Row(header, "session_id=" + sessionId, "evaluation_id=" + id, "start_elapsed_ms=" + start,
+                    "end_elapsed_ms=" + end, "operating_profile=Performance", "context_version=2", "opening_context=35",
+                    "closing_context=35", "stable_context=1", "outcome_version=2", "evaluation_outcome=" + outcome,
+                    "failure_type=" + (terminal ? "profile_deadline" : complete ? "none" : "card_removed"),
+                    "failure_attribution=" + attribution, "failure_evidence=" + (terminal ? "isolated" : "direct"),
+                    "failure_during_transition=0", "failure_elapsed_ms=" + end, "failure_amount=2200", "failure_detail=70",
+                    "failure_mask=" + (terminal ? "65536" : complete ? "0" : "2"),
+                    "safety_action=" + (terminal ? "stop_and_cooldown" : complete ? "none" : "stop_recording"),
+                    "terminal_eligible=" + (terminal ? "1" : "0"), "end_reason=" + mode, "full_window=" + (complete ? "1" : "0"),
+                    "sufficient_evidence=" + (complete ? "1" : "0"), "comparable=" + (complete ? "1" : "0"),
+                    "suitable_for_learning=" + (complete ? "1" : "0"), "reward_version=2", "reward=" + reward,
+                    "contributor_mask=" + (complete ? "15" : "0"), "reliability_constraint=" + (complete ? "PASS" : "N/A"),
+                    "reliability=" + (complete ? "1" : "N/A"), "survey_adequacy=" + (complete ? "1" : "N/A"),
+                    "resource_efficiency=" + (complete ? "0.8" : "N/A"), "processing_health=" + (complete ? "1" : "N/A"),
+                    "effective_reliability_weight=" + (complete ? "0.35" : "0"), "effective_survey_adequacy_weight=" + (complete ? "0.30" : "0"),
+                    "effective_resource_efficiency_weight=" + (complete ? "0.25" : "0"), "effective_processing_health_weight=" + (complete ? "0.10" : "0"));
+                evaluations.Add(new DiagnosticRow(session, IntelligenceKind.E, columns, source.Split(','), end, (int)id + 2));
+
+                var decision = Row(learnHeader, "session_id=" + sessionId, "evaluation_id=" + id, "elapsed_ms=" + end,
+                    "evaluation_start_ms=" + start, "operating_profile=Performance", "context_version=2", "start_context=35",
+                    "outcome_version=2", "reward_version=2", "reward=" + reward, "evaluation_outcome=" + outcome,
+                    "failure_attribution=" + attribution, "outcome=" + (complete ? "accepted" : terminal ? "negative" : "rejected"));
+                experiences.Add(new DiagnosticRow(session, IntelligenceKind.L, learnColumns, decision.Split(','), end, (int)id));
+            }
+            session.Logs[IntelligenceKind.E] = evaluations;
+            session.Logs[IntelligenceKind.L] = experiences;
+            session.Index();
+            var view = new IntelligenceView(new[] { session }, new IntelligenceFilter());
+            var run = view.OperationalResults().Single();
+            Check(evaluations[1].TerminalEligible && !evaluations[1].Eligible &&
+                session.EvaluationLink(experiences[1]) == evaluations[1] && IntelligenceView.Accepted(experiences[1]) &&
+                !IntelligenceView.Accepted(experiences[2]), "explicit IDs link terminal negatives while excluding external failures");
+            Check(run.Attempts == 3 && run.Completed == 1 && run.Positive == 1 && run.Negative == 1 && run.Rejected == 1 &&
+                run.External == 1 && run.Confirmed == 1 && run.Safety == 2 && Math.Abs(run.OutsideLearning - 1.0 / 3.0) < 0.00001 &&
+                run.AcceptedMean == 0.95 && run.AcceptedOutcomeMean == 0.475,
+                "operational statistics expose rejection, intermittent failure and mean including negatives");
+            var describe = typeof(IntelligenceWindow).GetMethod("Describe", BindingFlags.Static | BindingFlags.NonPublic);
+            var detail = (string)describe.Invoke(null, new object[] { evaluations[1] });
+            Check(detail.Contains("Terminal outcome utility 0") && detail.Contains("confirmed_profile") &&
+                detail.Contains("failure detail 70") && detail.Contains("stop_and_cooldown"),
+                "incident details expose evidence, terminal eligibility and safety action");
+        }
+
+        private static void IntegrityChecks(BrainSnapshot current)
+        {
+            string migrated = Path.Combine(sandbox, "stage8c-format1.bin");
+            string unsupported = Path.Combine(sandbox, "stage8d-unsupported-config.bin");
+            MakeSnapshot(migrated, 14, 2, 6, legacyFormat: true);
+            MakeSnapshot(unsupported, 15, 2, 6, configuration: BrainSnapshot.CanonicalConfiguration ^ 1u);
+            var old = BrainSnapshot.Read(migrated);
+            var unknown = BrainSnapshot.Read(unsupported);
+            string contract = File.ReadAllText(Path.Combine(repo, "firmware", "src", "RewardContract.h"));
+            Check(contract.Contains("stage8CConfigurationId = " + BrainSnapshot.CanonicalConfiguration + "u") &&
+                contract.Contains("stage8CCompositionId = " + BrainSnapshot.CanonicalComposition + "u") &&
+                old.CanRestore && old.Format == 1 && current.Format == 4 && BrainSnapshot.Comparable(old, current),
+                "firmware and Windows agree on the 8C migration contract across both layouts");
+            Check(unknown.Valid && !unknown.CanRestore && !BrainSnapshot.Comparable(unknown, current) &&
+                unknown.Status.Contains("archival export"), "CRC-valid unknown evaluator configurations are archival only");
+
+            var session = new WaddleSession("R0000014");
+            string header = Header(IntelligenceKind.E, contract: true);
+            var columns = header.Split(',').Select((field, i) => new { field, i }).ToDictionary(item => item.field, item => item.i);
+            Func<uint, uint, uint, DiagnosticRow> outcome = (id, start, configuration) =>
+            {
+                uint end = start + 60000;
+                string row = Row(header, "session_id=R0000014", "evaluation_id=" + id, "start_elapsed_ms=" + start,
+                    "end_elapsed_ms=" + end, "duration_ms=60000", "end_reason=full", "operating_profile=Balanced",
+                    "context_version=2", "opening_context=35", "closing_context=35", "stable_context=1", "outcome_version=2",
+                    "evaluation_outcome=complete_v2", "reward_version=2", "reward=0.9", "contributor_mask=15",
+                    "reward_composition_id=" + BrainSnapshot.CanonicalComposition, "evaluator_config_id=" + configuration, "session_token=15",
+                    "reliability=0.9", "survey_adequacy=0.9", "resource_efficiency=0.9", "processing_health=0.9",
+                    "effective_reliability_weight=0.35", "effective_survey_adequacy_weight=0.30", "effective_resource_efficiency_weight=0.25",
+                    "effective_processing_health_weight=0.10", "reliability_constraint=PASS", "full_window=1",
+                    "sufficient_evidence=1", "comparable=1", "suitable_for_learning=1");
+                return new DiagnosticRow(session, IntelligenceKind.E, columns, row.Split(','), end, (int)id);
+            };
+            var good = outcome(1, 0, BrainSnapshot.CanonicalConfiguration);
+            var wrong = outcome(2, 60000, BrainSnapshot.CanonicalConfiguration + 1);
+            var unstamped = outcome(3, 120000, 0);
+            session.Logs[IntelligenceKind.E] = new List<DiagnosticRow> { good, wrong, unstamped };
+            session.Index();
+            var view = new IntelligenceView(new[] { session }, new IntelligenceFilter());
+            var summaries = view.OperationalResults().ToArray();
+            Check(good.Eligible && !wrong.Eligible && !unstamped.Eligible && summaries.Length == 3 &&
+                summaries.Count(item => item.CompleteMean == 0.9) == 1 && summaries.Sum(item => item.Incompatible) == 2 &&
+                !summaries.Any(item => item.AcceptedOutcomeMean.HasValue), "unknown contracts stay visible without entering reward comparisons");
+            var duplicateSession = new WaddleSession("R0000015");
+            var first = outcome(1, 0, BrainSnapshot.CanonicalConfiguration);
+            var second = outcome(1, 0, BrainSnapshot.CanonicalConfiguration);
+            duplicateSession.Logs[IntelligenceKind.E] = new List<DiagnosticRow> { first, second };
+            duplicateSession.Index();
+            Check(first.ConflictingEvaluation && second.ConflictingEvaluation && !first.Eligible && !second.Eligible,
+                "conflicting explicit window IDs cannot enter averages");
+
+            string learningHeader = Header(IntelligenceKind.L, contract: true);
+            var learningColumns = learningHeader.Split(',').Select((field, i) => new { field, i })
+                .ToDictionary(item => item.field, item => item.i);
+            foreach (bool conflict in new[] { false, true })
+            {
+                session = new WaddleSession("R0000014");
+                var evaluation = outcome(1, 0, BrainSnapshot.CanonicalConfiguration);
+                Func<int, string, DiagnosticRow> learned = (rowNumber, result) => new DiagnosticRow(session,
+                    IntelligenceKind.L, learningColumns, Row(learningHeader, "session_id=R0000014", "evaluation_id=1",
+                        "elapsed_ms=60000", "evaluation_start_ms=0", "operating_profile=Balanced", "context_version=2",
+                        "start_context=35", "evaluated_context=35", "outcome_version=2", "reward_version=2",
+                        "evaluation_outcome=complete_v2", "reward=0.9", "reward_composition_id=" + BrainSnapshot.CanonicalComposition,
+                        "evaluator_config_id=" + BrainSnapshot.CanonicalConfiguration, "session_token=15",
+                        "outcome=" + result, "reason=entry_" + rowNumber).Split(','), 60000, rowNumber);
+                var rows = new List<DiagnosticRow> { learned(1, "accepted"), learned(2, conflict ? "rejected" : "accepted") };
+                session.Logs[IntelligenceKind.E] = new List<DiagnosticRow> { evaluation };
+                session.Logs[IntelligenceKind.L] = rows;
+                session.Index();
+                var revised = new IntelligenceView(new[] { session }, new IntelligenceFilter());
+                Check(revised.Learning.Count(IntelligenceView.Accepted) == (conflict ? 0 : 1) &&
+                    revised.OperationalResults().Single().Positive == (conflict ? 0 : 1) &&
+                    session.Warnings.Any(message => message.Contains("Conflicting learning rows")) == conflict &&
+                    session.Rows(IntelligenceKind.L).Count() == 2,
+                    conflict ? "contradictory learning rows remain visible with no canonical outcome" :
+                        "learning progression and counts accept one canonical row per evaluation");
+            }
+        }
+
         private static void BuildSession(string path)
         {
             Write(Path.Combine(path, "R0000001.CSV"), Survey.Header,
@@ -301,7 +604,9 @@ namespace SignalRoute
                 Telemetry(t, 51000, "Balanced", "snapshot"), Telemetry(t, 71000, "Balanced", "snapshot"),
                 Telemetry(t, 81000, "Balanced", "snapshot"), Telemetry(t, 120050, "Balanced", "profile_transition"),
                 Telemetry(t, 240000, "Balanced", "session_end"));
-            string e = Header(IntelligenceKind.E);
+            string e = String.Join(",", Header(IntelligenceKind.E).Split(',').Select(column =>
+                column.Replace("survey_adequacy", "energy").Replace("resource_efficiency", "processing")
+                      .Replace("processing_health", column.StartsWith("effective_", StringComparison.Ordinal) ? "gps" : "gps_quality")));
             Write(Path.Combine(path, "E0000001.CSV"), e,
                 Evaluation(e, 0, 60000, "Economy", "0.75", "PASS", 1, true),
                 Evaluation(e, 60000, 120000, "Balanced", "0.00", "FAIL", 1, true),
@@ -356,7 +661,7 @@ namespace SignalRoute
                 "balanced_session_ms=180000", "performance_session_ms=0");
         }
 
-        private static string Header(IntelligenceKind kind)
+        private static string Header(IntelligenceKind kind, bool contract = false)
         {
             string file = kind == IntelligenceKind.T ? "EnvironmentalTelemetry" :
                 kind == IntelligenceKind.E ? "EvaluationCsv" : kind == IntelligenceKind.L ? "LearningCsv" :
@@ -364,7 +669,8 @@ namespace SignalRoute
             string content = File.ReadAllText(Path.Combine(repo, "firmware", "src", file + ".cpp"));
             var literal = Regex.Match(content, @"CsvHeader\[\]\s*=([\s\S]*?);").Groups[1].Value;
             string header = String.Concat(Regex.Matches(literal, "\"([^\"]*)\"").Cast<Match>().Select(match => match.Groups[1].Value));
-            return header.Replace(@"\n", "");
+            header = header.Replace(@"\n", "");
+            return contract ? header : header.Replace(",reward_composition_id,evaluator_config_id,session_token", "");
         }
 
         private static string Row(string header, params string[] values)
@@ -373,21 +679,128 @@ namespace SignalRoute
             return String.Join(",", header.Split(',').Select(name => fields.ContainsKey(name) ? fields[name] : "N/A"));
         }
 
+        private static void EvidenceChecks()
+        {
+            string legacy = Path.Combine(sandbox, "stage8d-format2.bin");
+            string current = Path.Combine(sandbox, "stage8e-measured.bin");
+            MakeSnapshot(legacy, 25, 2, 6, priorFormat: true);
+            var previous = BrainSnapshot.Read(legacy);
+            var legacyArm = previous.Actions[1];
+            Check(previous.CanRestore && previous.Format == 2 && legacyArm.Count == 3 && legacyArm.Estimate == .7f &&
+                legacyArm.Measured == 0 && !legacyArm.StdDev.HasValue && legacyArm.Strength == "Limited",
+                "format 2 retains Stage 8D utility and counts with variance and outings unavailable");
+
+            var varying = new BrainAction(.5f, 3, .5f, .5f, 3, 1, 3);
+            MakeSnapshot(current, 26, 2, 6, measuredArm: varying);
+            var loaded = BrainSnapshot.Read(current);
+            var action = loaded.Actions[1];
+            var sameMean = new BrainAction(.5f, 3, .5f, 0, 3, 1, 3);
+            Check(loaded.CanRestore && BrainSnapshot.Comparable(previous, loaded) && action.Valid &&
+                action.MeasuredMean == .5f && action.Variance == .25 && action.StdDev == .5 &&
+                action.Outings == 1 && action.Concentration == 1 && action.Width > sameMean.Width,
+                "current snapshots restore the firmware lifetime mean, sample variance, outing concentration and uncertainty");
+
+            loaded.Actions[0] = new BrainAction(.55f, 24, .55f, 0, 24, 8, 3);
+            loaded.Actions[1] = new BrainAction(.59f, 24, .59f, 0, 24, 8, 3);
+            loaded.Actions[2] = new BrainAction(.87f, 24, .87f, 0, 24, 8, 3);
+            var preference = BrainContext.Preference(loaded, 0);
+            Check(loaded.Actions.All(a => a.Measured == 0 || a.Strength == "Established") &&
+                preference.Profile == 2 && preference.Evidence == .85 &&
+                Math.Abs(loaded.Actions[2].Width - .13 / Math.Sqrt(8)) < .000001,
+                "distinct outings and separated uncertainty reproduce the firmware established lead");
+            loaded.Actions[1] = new BrainAction(.86f, 24, .86f, 0, 24, 8, 3);
+            preference = BrainContext.Preference(loaded, 0);
+            Check(preference.Profile == -1 && preference.Evidence == .55, "overlapping widths withhold an established lead");
+            loaded.Actions[1] = new BrainAction(.59f, 24, .59f, 0, 24, 1, 24);
+            preference = BrainContext.Preference(loaded, 0);
+            Check(preference.Profile == -1 && preference.Evidence == .25, "one dense outing remains limited evidence");
+
+            MakeSnapshot(current, 27, 2, 6, measuredArm: new BrainAction(.5f, 3, .5f, -.5f, 3, 1, 3));
+            Check(!BrainSnapshot.Read(current).Valid, "valid CRC cannot admit a negative second central moment");
+            MakeSnapshot(current, 28, 2, 6, measuredArm: new BrainAction(.5f, 3, .5f, 0, 3, 1, 2));
+            Check(!BrainSnapshot.Read(current).Valid, "valid CRC cannot admit inconsistent outing counters");
+        }
+
+        private static void AdaptiveChecks()
+        {
+            string file = Path.Combine(sandbox, "stage8f-adaptive.bin");
+            var lifetime = new BrainAction(.5f, 3, .5f, .5f, 3, 2, 2);
+            MakeSnapshot(file, 29, 2, 6, measuredArm: lifetime, statisticalFormat: true);
+            var previous = BrainSnapshot.Read(file);
+            var old = previous.Actions[1];
+            Check(previous.CanRestore && previous.Format == 3 && old.Variance == .25 && old.Outings == 2 &&
+                old.Recent.Samples == 0 && old.PolicyUtility == .5 && old.RecentStrength == "Limited",
+                "Stage 8E snapshots retain historical variance and outings with an explicitly limited adaptive prior");
+            const float variance = (.81f * .145f * .145f + .09f * .355f * .355f + .10f * .855f * .855f) / (1 - .6742f);
+            var recent = new RecentEvidence(.145f, variance * (1 - .6742f), .6742f, .82f, 24, 3);
+            MakeSnapshot(file, 30, 2, 6, measuredArm: new BrainAction(.5f, 3, .5f, .5f, 3, 2, 2, recent));
+            var current = BrainSnapshot.Read(file);
+            var action = current.Actions[1];
+            Check(current.CanRestore && current.Format == 4 && BrainSnapshot.Comparable(previous, current) &&
+                Math.Abs(action.PolicyUtility - .145) < .000001 && action.Estimate == .5f &&
+                Math.Abs(action.Recent.StdDev.Value - Math.Sqrt(variance)) < .000001 &&
+                Math.Abs(action.Recent.Effective - .5 / .82) < .000001 && action.Recent.Age == 24,
+                "format 4 reproduces firmware weighted variance, support, freshness and separate utilities");
+            MakeSnapshot(file, 31, 2, 6, measuredArm: new BrainAction(.5f, 3, .5f, .5f, 3, 2, 2,
+                new RecentEvidence(.145f, .1f, .9f, .82f, 24, 3)));
+            Check(!BrainSnapshot.Read(file).Valid, "a valid CRC cannot admit inconsistent squared outing weights");
+            MakeSnapshot(file, 32, 2, 6, measuredArm: new BrainAction(.5f, 3, .5f, .5f, 3, 2, 2, recent),
+                reservedAdaptiveByte: 1);
+            Check(!BrainSnapshot.Read(file).Valid, "a valid CRC cannot hide an unknown adaptive encoding");
+
+            current.Actions[0] = new BrainAction(.9f, 24, .9f, 0, 24, 8, 3, new RecentEvidence(.3f, 0, .06f, .13f, 6, 24));
+            current.Actions[1] = new BrainAction(.5f, 24, .5f, 0, 24, 8, 3, new RecentEvidence(.6f, 0, .06f, .13f, 4, 24));
+            current.Actions[2] = new BrainAction(.6f, 24, .6f, 0, 24, 8, 3, new RecentEvidence(.9f, 0, .06f, .13f, 0, 24));
+            Check(BrainContext.Preference(current, 0).Profile == 0 && BrainContext.Preference(current, 0, recent: true).Profile == 2,
+                "the same snapshot can display different lifetime and adaptive leads");
+
+            string heading = "event,context,context_version,evidence_version,eligible_profile_mask,probe_kind,performance_reward," +
+                "performance_adaptive_utility,performance_utility_delta,performance_evidence_age,performance_adaptive_origin";
+            var fields = heading.Split(',').Select((name, index) => new { name, index }).ToDictionary(item => item.name, item => item.index);
+            var decision = new DiagnosticRow(new WaddleSession("R0000001"), IntelligenceKind.S, fields,
+                "decision,21,2,2,6,stale,0.60000,0.90000,+0.30000,60,observed".Split(','), 60000, 1);
+            var describe = typeof(IntelligenceWindow).GetMethod("Describe", BindingFlags.Static | BindingFlags.NonPublic);
+            string explanation = (string)describe.Invoke(null, new object[] { decision });
+            Check(explanation.Contains("probe stale") && explanation.Contains("Performance recent utility 0.90000") &&
+                explanation.Contains("Performance eligible") && explanation.Contains("Economy excluded") && decision.Decimal("performance_utility_delta") == .3,
+                "adaptive decision details explain stale probes, eligibility and recorded current utility");
+        }
+
         private static void MakeSnapshot(string filename, ulong generation, ushort version, uint firstTotal,
-                                         bool invalidScore = false, bool invalidCount = false)
+                                         bool invalidScore = false, bool invalidCount = false, ushort context = BrainSnapshot.ContextVersion,
+                                         ushort outcomes = BrainSnapshot.AlgorithmVersion, bool legacyFormat = false,
+                                         uint configuration = BrainSnapshot.CanonicalConfiguration, bool priorFormat = false,
+                                         BrainAction? measuredArm = null, bool statisticalFormat = false, byte reservedAdaptiveByte = 0)
         {
             uint total = firstTotal + 3;
             using (var stream = new MemoryStream())
             using (var writer = new BinaryWriter(stream))
             {
                 writer.Write(new[] { (byte)'W', (byte)'D', (byte)'B', (byte)'R' });
-                foreach (ushort field in new ushort[] { 1, 1, 1, version, 1, 1, 108, 3 }) writer.Write(field);
-                writer.Write(2640u); writer.Write(generation); writer.Write(0u);
+                var old = legacyFormat || version == BrainSnapshot.LegacyRewardVersion || outcomes == 1;
+                ushort format = old ? (ushort)1 : priorFormat ? (ushort)2 : statisticalFormat ? (ushort)3 : (ushort)4;
+                foreach (ushort field in new ushort[] { format, 1, version == BrainSnapshot.LegacyRewardVersion ? (ushort)1 : outcomes, version, context, 1, 108, 3 }) writer.Write(field);
+                writer.Write(old ? 2640u : priorFormat ? 2648u : statisticalFormat ? 9128u : 15608u);
+                writer.Write(generation); writer.Write(0u);
+                if (!old) { writer.Write(BrainSnapshot.CanonicalComposition); writer.Write(configuration); }
                 foreach (uint value in new[] { total, 0u, 1u, 1u, 3u, 3u, 1u, total - 1, 1u, 0u, 1u, 2u }) writer.Write(value);
                 for (int i = 0; i < 324; ++i)
                 {
-                    writer.Write(i == 0 ? (invalidScore ? Single.NaN : 0f) : i == 1 ? 0.7f : i == 2 ? 0.4f : 0f);
+                    writer.Write(i == 0 ? (invalidScore ? Single.NaN : 0f) : i == 1 ? (measuredArm.HasValue ? measuredArm.Value.Estimate : .7f) : i == 2 ? .4f : 0f);
                     writer.Write(i == 0 ? firstTotal - (invalidCount ? 2u : 3u) : i < 3 ? 3u : 0u);
+                    if (format >= 3)
+                    {
+                        BrainAction evidence = i == 1 ? measuredArm.GetValueOrDefault() : default(BrainAction);
+                        writer.Write(evidence.MeasuredMean); writer.Write(evidence.M2); writer.Write(evidence.Measured);
+                        writer.Write(evidence.Outings); writer.Write(evidence.LargestOuting);
+                        if (format == 4)
+                        {
+                            var adaptive = evidence.Recent;
+                            writer.Write(adaptive.Mean); writer.Write(adaptive.Moment); writer.Write(adaptive.WeightSquares);
+                            writer.Write(adaptive.OutingSquares); writer.Write(adaptive.Age); writer.Write(adaptive.Samples);
+                            writer.Write(i == 1 ? reservedAdaptiveByte : (byte)0);
+                        }
+                    }
                 }
                 var data = stream.ToArray();
                 // Independent CRC-32/ISO-HDLC table-style algorithm.

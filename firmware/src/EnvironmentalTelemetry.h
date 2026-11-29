@@ -2,6 +2,7 @@
 
 #include "Movement.h"
 #include "OperatingProfile.h"
+#include "EnvironmentContext.h"
 #include <stddef.h>
 
 template<typename T>
@@ -18,9 +19,7 @@ struct Measurement {
 };
 
 enum class PhysicalMotion { Stationary, Moving };
-enum class RadioActivity { Low, Moderate, High };
 enum class GpsStatus { NoData, Searching, Fixed, Lost };
-enum class RadioSource : uint8_t { Wifi, Ble };
 enum class TelemetryEvent { Snapshot, ProfileTransition, SessionEnd };
 
 struct RadioScanStats {
@@ -120,4 +119,5 @@ const char* gpsStatusName(GpsStatus status);
 extern const char telemetryCsvHeader[];
 size_t formatTelemetryRow(char* output, size_t capacity, const char* session, uint32_t elapsed,
                           const TelemetrySnapshot& snapshot, const ProfileUsage& profile, TelemetryEvent event,
-                          OperatingProfile previous = OperatingProfile::Count);
+                          const waddleBrain::ContextSnapshot& perception,
+                          OperatingProfile previous = OperatingProfile::Count, uint32_t attemptsOpened = 0);

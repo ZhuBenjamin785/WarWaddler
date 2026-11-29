@@ -2,7 +2,8 @@
 param(
     [Parameter(Mandatory = $true)] [string]$ReleaseDirectory,
     [switch]$InstallerLifecycle,
-    [string]$InnoCompiler
+    [string]$InnoCompiler,
+    [string]$PreviousReleaseDirectory
 )
 $ErrorActionPreference = 'Stop'
 $testId = [Guid]::NewGuid().ToString('N')
@@ -63,6 +64,7 @@ function Launch-Application([string]$Exe) {
     $start.UseShellExecute = $false
     $start.WindowStyle = [Diagnostics.ProcessWindowStyle]::Hidden
     $start.EnvironmentVariables['PLATFORMIO_CORE_DIR'] = (Join-Path $work 'PlatformIO absent')
+    $start.EnvironmentVariables['PATH'] = (Join-Path $env:SystemRoot 'System32') + ';' + $env:SystemRoot
     $start.EnvironmentVariables.Remove('PYTHONPATH')
     Wait-ForWarWaddler ([Diagnostics.Process]::Start($start))
 }
@@ -99,13 +101,17 @@ try {
         'Recordings/R0000001.CSV',
         'Intelligence/Originals/test-brain/original.bin',
         'Intelligence/Restore backups/backup/brain.bin',
+        'Duck Profiles/retained.wdl',
         'Logs/WarWaddler.log'
     )
     $protected = @{}
     foreach ($relative in $fixturePaths) {
         $path = Join-Path $env:WARWADDLER_DATA_DIR $relative
         New-Item -ItemType Directory -Force -Path (Split-Path $path -Parent) | Out-Null
-        if ($relative.StartsWith('Recordings/')) { Copy-Item -LiteralPath (Join-Path $project 'windows/demo.csv') -Destination $path }
+        if ($relative.StartsWith('Recordings/')) {
+            @('elapsed_ms,latitude,longitude,network_id,channel,rssi_dbm,radio',
+              '100,12.3,45.6,1111111111111111,1,-55,wifi') | Set-Content -LiteralPath $path -Encoding ASCII
+        }
         else { "release preservation fixture $relative" | Set-Content -LiteralPath $path }
         $protected[$path] = File-Hash $path
     }
@@ -124,6 +130,13 @@ try {
     Expand-Archive -LiteralPath $zip[0].FullName -DestinationPath $expanded
     $app = Join-Path $expanded 'WarWaddler.exe'
     Require ((File-Hash $app) -eq (File-Hash (Join-Path $portable 'WarWaddler.exe'))) 'Portable archive app bytes differ from staging.'
+    $resources = [Reflection.Assembly]::ReflectionOnlyLoad([IO.File]::ReadAllBytes($app)).GetManifestResourceNames()
+    Require (@(Compare-Object @('SignalRoute.AppIcon', 'SignalRoute.DuckSprite') @($resources)).Count -eq 0) 'Unexpected data embedded in the Windows app.'
+    foreach ($entry in Get-ChildItem -LiteralPath $expanded -File -Recurse -Force) {
+        $relative = $entry.FullName.Substring($expanded.Length + 1).Replace('\', '/')
+        Require ($relative -notmatch '(?i)(^|/)(Recordings|Intelligence|Duck Profiles|WaddleBrain|WaddleLife|MapCache|TileCache|Diagnostics|Logs|Settings\.xml)(/|$)' -and
+            $entry.Extension -notin @('.csv', '.gpx', '.wdl', '.wdbr', '.sqlite', '.sqlite3', '.db', '.log', '.jsonl')) "User data in portable archive: $relative"
+    }
     $exeInfo = (Get-Item -LiteralPath $app).VersionInfo
     $expectedVersion = ([xml](Get-Content -LiteralPath (Join-Path $project 'windows/ReleaseVersion.xml') -Raw)).warwaddler.application
     Require ($exeInfo.ProductName -eq 'WarWaddler' -and $exeInfo.ProductVersion -eq $expectedVersion) 'Windows executable metadata did not match release.'
@@ -144,6 +157,14 @@ try {
     Require ($LASTEXITCODE -eq 0 -and "$help" -match '--no-compress' -and "$help" -match '--flash-size') 'Flasher arguments are unsupported.'
     Write-Output "Verified release checksums, icon, version, firmware layout and $result."
 
+    $preservationRoot = $env:WARWADDLER_DATA_DIR
+    try {
+        $env:WARWADDLER_DATA_DIR = Join-Path $work 'Fresh User Data'
+        Launch-Application $app
+        Require (!(Test-Path -LiteralPath (Join-Path $env:WARWADDLER_DATA_DIR 'Recordings'))) 'A fresh launch created a recording library.'
+    }
+    finally { $env:WARWADDLER_DATA_DIR = $preservationRoot }
+
     Launch-Application $app
     $settings = ([xml](Get-Content -LiteralPath $settingsFile -Raw)).viewer
     Require ($settings.basemap -eq 'false' -and $settings.gpsOnly -eq 'true' -and $settings.gpsGapSeconds -eq '29') 'Viewer preferences did not persist.'
@@ -155,23 +176,32 @@ try {
         Require (!(Test-Path -LiteralPath $installed)) 'WarWaddler is already installed for this user. Validate in a disposable Windows account.'
         Require (!(Test-Path -LiteralPath $shortcut)) 'The test Start menu shortcut already exists.'
         Require (!(Test-Path -LiteralPath $desktop)) 'A desktop shortcut named WarWaddler already exists. Validate in a disposable Windows account.'
-        Require ([bool]($InnoCompiler -and (Test-Path -LiteralPath $InnoCompiler))) 'Pass -InnoCompiler with the path to ISCC.exe for the upgrade test.'
-
         $setup = Join-Path $release 'WarWaddler-Setup.exe'
         $reject = Run-Setup $setup @(('/DIR="' + $env:WARWADDLER_DATA_DIR + '"'), ('/GROUP="' + $startGroup + '"'), '/TASKS=')
         Require ($reject -ne 0 -and !(Test-Path -LiteralPath $installed)) 'Installer accepted a user data directory as its application directory.'
-        $prior = Join-Path $work 'Old Payload'
-        Copy-Item -LiteralPath $portable -Destination $prior -Recurse
-        $baseline = Join-Path $work 'baseline.xml'
-        '<warwaddler application="1.0.9"/>' | Set-Content -LiteralPath $baseline
-        & (Join-Path $project 'windows/Build.ps1') -OutputPath (Join-Path $prior 'WarWaddler.exe') -VersionFile $baseline
-        & $InnoCompiler '/Qp' '/DAppVersion=1.0.9' "/DPayload=$prior" "/O$work" (Join-Path $project 'windows/installer/WarWaddler.iss')
-        Require ($LASTEXITCODE -eq 0) 'Could not compile the upgrade baseline.'
+        if ($PreviousReleaseDirectory) {
+            $previousRelease = (Resolve-Path -LiteralPath $PreviousReleaseDirectory).Path
+            $oldSetup = Join-Path $previousRelease 'WarWaddler-Setup.exe'
+            Require (Test-Path -LiteralPath $oldSetup -PathType Leaf) 'The earlier release is missing its installer.'
+            $baselineVersion = (Get-Item -LiteralPath (Join-Path $previousRelease 'portable/WarWaddler.exe')).VersionInfo.ProductVersion
+            Require ($baselineVersion -match '^\d+\.\d+\.\d+$' -and [version]$baselineVersion -lt [version]$expectedVersion) 'The supplied release must be an earlier WarWaddler version.'
+        } else {
+            Require ([bool]($InnoCompiler -and (Test-Path -LiteralPath $InnoCompiler))) 'Supply an earlier release or pass -InnoCompiler with the path to ISCC.exe.'
+            $prior = Join-Path $work 'Old Payload'
+            Copy-Item -LiteralPath $portable -Destination $prior -Recurse
+            $baseline = Join-Path $work 'baseline.xml'
+            $baselineVersion = '1.0.9'
+            '<warwaddler application="1.0.9"/>' | Set-Content -LiteralPath $baseline
+            & (Join-Path $project 'windows/Build.ps1') -OutputPath (Join-Path $prior 'WarWaddler.exe') -VersionFile $baseline
+            & $InnoCompiler '/Qp' "/DAppVersion=$baselineVersion" "/DPayload=$prior" "/O$work" (Join-Path $project 'windows/installer/WarWaddler.iss')
+            Require ($LASTEXITCODE -eq 0) 'Could not compile the upgrade baseline.'
+            $oldSetup = Join-Path $work 'WarWaddler-Setup.exe'
+        }
         $ownsInstallation = $true
-        $oldResult = Run-Setup (Join-Path $work 'WarWaddler-Setup.exe') @(('/DIR="' + $program + '"'), ('/GROUP="' + $startGroup + '"'), '/TASKS=desktopicon')
+        $oldResult = Run-Setup $oldSetup @(('/DIR="' + $program + '"'), ('/GROUP="' + $startGroup + '"'), '/TASKS=desktopicon')
         Require ($oldResult -eq 0) "Baseline setup failed ($oldResult)."
         $first = Get-ItemProperty -LiteralPath $installed
-        Require ($first.DisplayVersion -eq '1.0.9' -and $first.DisplayName -eq 'WarWaddler') 'Baseline did not register in Installed Apps.'
+        Require ($first.DisplayVersion -eq $baselineVersion -and $first.DisplayName -eq 'WarWaddler') 'Baseline did not register in Installed Apps.'
         Require (Test-Path -LiteralPath $shortcut) "Start menu shortcut missing at $shortcut."
         Require (Test-Path -LiteralPath $desktop) "Optional desktop shortcut missing at $desktop."
         Confirm-UserFiles

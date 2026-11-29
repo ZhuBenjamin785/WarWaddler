@@ -1,12 +1,13 @@
 #include "AutonomousController.h"
-#include "CsvBuffer.h"
+#include "DecisionEvidenceCsv.h"
 
 namespace waddleBrain {
 const char autonomousCsvHeader[] =
     "session_id,decision_id,event,elapsed_ms,context,previous_profile,recommended_profile,controller_outcome,"
     "selection_type,reason,confidence,economy_reward,economy_count,balanced_reward,balanced_count,"
     "performance_reward,performance_count,dwell_remaining_ms,restricted_profile_mask,requested_profile,"
-    "actual_profile,manual_override,safety_fallback,evaluation_id\n";
+    "actual_profile,manual_override,safety_fallback,evaluation_id,context_version,exploration_probability,"
+    WADDLE_DECISION_COLUMNS "policy_evidence,fallback_reason" WADDLE_ADAPTIVE_COLUMNS "\n";
 
 size_t formatAutonomousEvent(char* output, size_t capacity, const char* session, uint32_t sessionStart,
                              uint32_t now, const char* event, const AutonomousDecision& decision) {
@@ -32,8 +33,10 @@ size_t formatAutonomousEvent(char* output, size_t capacity, const char* session,
     csv.append(",%lu,%u,%s,%s,%u,%u", static_cast<unsigned long>(decision.dwellRemainingMs),
                unsigned(decision.restricted), profileName(decision.requested), profileName(decision.actual),
                unsigned(decision.reason == AutoReason::ManualOverride), unsigned(decision.safetyFallback));
-    if (proposal.evaluationId) csv.append(",%lu\n", static_cast<unsigned long>(proposal.evaluationId));
-    else csv.append(",N/A\n");
+    if (proposal.evaluationId) csv.append(",%lu", static_cast<unsigned long>(proposal.evaluationId));
+    else csv.append(",N/A");
+    csv.append(",%u,%.3f", unsigned(contextClassificationVersion), proposal.explorationProbability);
+    appendDecisionEvidence(csv, proposal);
     return csv.size();
 }
 }

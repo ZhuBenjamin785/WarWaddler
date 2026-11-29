@@ -18,3 +18,17 @@ Settings.xml
 .env
 *.pfx
 *.pem
+
+# Personal survey exports and device snapshots
+Duck Profiles/
+WaddleBrain/
+WaddleLife/
+TileCache/
+Diagnostics/
+*.[Cc][Ss][Vv]
+*.[Gg][Pp][Xx]
+*.wdl
+*.wdbr
+*.sqlite*
+*.jsonl
+*.log

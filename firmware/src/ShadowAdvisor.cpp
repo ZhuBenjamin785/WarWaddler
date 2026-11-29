@@ -4,30 +4,18 @@ namespace waddleBrain {
 namespace {
 bool unitRange(float value) { return value >= 0 && value <= 1; }
 
-ShadowConfidence confidenceFor(const ContextEstimates& state, const Recommendation& selected,
-                               const LearningConfig& learning, const ShadowConfig& config) {
-    const auto& action = state.actions[profileIndex(selected.profile)];
-    if (!state.valid || !action.estimate.experiences) return ShadowConfidence::Untrained;
-    if (selected.reason != RecommendationReason::Exploitation || !action.sufficientlyExplored)
-        return ShadowConfidence::Low;
-
-    const float coverage = float(state.experiences) / (float(learning.fullConfidenceExperiences) * profileCount);
-    const float evidence = state.confidence * (coverage < 1 ? coverage : 1);
-    if (evidence >= config.highConfidence) return ShadowConfidence::High;
-    if (evidence >= config.moderateConfidence) return ShadowConfidence::Moderate;
-    return ShadowConfidence::Low;
-}
-
 ShadowReason reasonFor(const ContextEstimates& state, const Recommendation& selected, float similarGap, uint8_t eligible) {
     if (selected.reason == RecommendationReason::InvalidContext) return ShadowReason::ContextUnavailable;
+    if (selected.reason == RecommendationReason::ColdStart) return ShadowReason::ColdStart;
     if (selected.isFallback()) return ShadowReason::InsufficientExperiences;
     const auto& known = state.actions[profileIndex(selected.profile)];
+    if (selected.probe == ExplorationKind::Stale) return ShadowReason::StaleEvidence;
     if (selected.reason == RecommendationReason::Exploration)
         return known.sufficientlyExplored ? ShadowReason::Exploration : ShadowReason::UndertrainedAction;
 
     for (uint8_t i = 0; i < profileCount; ++i) {
         if ((eligible & (1u << i)) && i != profileIndex(selected.profile) && state.actions[i].sufficientlyExplored &&
-            known.estimate.estimatedReward - state.actions[i].estimate.estimatedReward <= similarGap)
+            selected.decisionUtility[profileIndex(selected.profile)] - selected.decisionUtility[i] <= similarGap)
             return ShadowReason::SimilarSupportedRewards;
     }
     return ShadowReason::HighestSupportedReward;
@@ -36,11 +24,6 @@ ShadowReason reasonFor(const ContextEstimates& state, const Recommendation& sele
 
 ShadowAdvisor::ShadowAdvisor(const ShadowConfig& requested) : config(requested) {
     const ShadowConfig defaults;
-    if (!(config.moderateConfidence > 0) || !unitRange(config.highConfidence) ||
-        config.highConfidence <= config.moderateConfidence) {
-        config.moderateConfidence = defaults.moderateConfidence;
-        config.highConfidence = defaults.highConfidence;
-    }
     if (!unitRange(config.similarRewardGap)) config.similarRewardGap = defaults.similarRewardGap;
 }
 
@@ -79,9 +62,10 @@ bool ShadowAdvisor::openWindow(uint32_t windowStart, uint32_t now, ContextKey co
 
 ShadowDecision makeProfileRecommendation(uint32_t start, uint32_t now, ContextKey context, OperatingProfile active,
                                          LiveLearning& learning, uint8_t eligible, const ShadowConfig& config) {
-    const auto state = learning.engine().estimates(context);
-    const auto choice = learning.recommendForDecision(context, eligible);
-    const auto& rules = learning.engine().configuration();
+    auto choice = learning.recommendForDecision(context, eligible, now);
+    const auto state = learning.engine().estimates(context, eligible);
+    if (choice.isFallback() && choice.profile == OperatingProfile::Count &&
+        context.valid() && (eligible & profileAction(active))) choice.profile = active;
     ShadowDecision result;
     result.windowStartMs = start;
     result.issuedAtMs = now;
@@ -89,9 +73,9 @@ ShadowDecision makeProfileRecommendation(uint32_t start, uint32_t now, ContextKe
     result.activeAtIssue = active;
     result.recommendation = choice;
     result.reason = reasonFor(state, choice, config.similarRewardGap, eligible);
-    result.confidence = confidenceFor(state, choice, rules, config);
+    result.confidence = static_cast<ShadowConfidence>(choice.strength);
     result.validity = ShadowValidity::Current;
-    result.explorationProbability = rules.epsilon;
+    result.explorationProbability = choice.explorationProbability;
     for (uint8_t i = 0; i < profileCount; ++i) result.estimates[i] = state.actions[i].estimate;
     result.matched = active == choice.profile;
     return result;
@@ -147,18 +131,14 @@ const char* shadowReasonText(ShadowReason reason) {
         case ShadowReason::SimilarSupportedRewards: return "Similar supported rewards";
         case ShadowReason::InsufficientExperiences: return "Insufficient learning experiences";
         case ShadowReason::ContextUnavailable: return "Environmental context unavailable";
+        case ShadowReason::ColdStart: return "No outcomes for eligible profiles";
+        case ShadowReason::StaleEvidence: return "Rechecking older evidence";
     }
     return "N/A";
 }
 
 const char* shadowConfidenceName(ShadowConfidence confidence) {
-    switch (confidence) {
-        case ShadowConfidence::Untrained: return "Untrained";
-        case ShadowConfidence::Low: return "Low";
-        case ShadowConfidence::Moderate: return "Moderate";
-        case ShadowConfidence::High: return "High";
-    }
-    return "N/A";
+    return evidenceStrengthName(static_cast<EvidenceStrength>(confidence));
 }
 
 const char* shadowValidityName(ShadowValidity validity) {

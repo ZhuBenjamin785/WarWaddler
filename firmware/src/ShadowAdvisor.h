@@ -6,14 +6,12 @@ namespace waddleBrain {
 enum class ShadowConfidence : uint8_t { Untrained, Low, Moderate, High };
 enum class ShadowReason : uint8_t {
     UndertrainedAction, Exploration, HighestSupportedReward, SimilarSupportedRewards,
-    InsufficientExperiences, ContextUnavailable
+    InsufficientExperiences, ContextUnavailable, ColdStart, StaleEvidence
 };
 enum class ShadowValidity : uint8_t { Current, Stale, Disabled, Closed };
 enum class ShadowEvent : uint8_t { Decision, ContextStale, Followed, ModeExit, EvaluationClosed };
 
 struct ShadowConfig {
-    float moderateConfidence = 0.35f;
-    float highConfidence = 0.75f;
     float similarRewardGap = 0.05f;
 };
 
@@ -29,7 +27,10 @@ struct ShadowDecision {
     float explorationProbability = 0;
     bool matched = false, followed = false;
 
-    const LearningEntry& recommendedEstimate() const { return estimates[profileIndex(recommendation.profile)]; }
+    LearningEntry recommendedEstimate() const {
+        return profileIndex(recommendation.profile) < profileCount
+            ? estimates[profileIndex(recommendation.profile)] : LearningEntry{};
+    }
 };
 
 ShadowDecision makeProfileRecommendation(uint32_t start, uint32_t now, ContextKey context, OperatingProfile active,

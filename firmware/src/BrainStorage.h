@@ -3,8 +3,13 @@
 #include "LiveLearning.h"
 
 namespace waddleBrain {
-constexpr uint16_t brainFormatVersion = 1;
-constexpr size_t brainHeaderBytes = 36, brainPayloadBytes = 48 + contextActionCount * 8;
+constexpr uint16_t brainFormatVersion = 4;
+constexpr size_t brainHeaderBytes = 36, brainIdentityBytes = 8, brainHistoryBytes = 48;
+constexpr size_t statisticalBrainEntryBytes = 28, brainEntryBytes = 48;
+constexpr size_t legacyBrainPayloadBytes = brainHistoryBytes + contextActionCount * 8;
+constexpr size_t priorBrainPayloadBytes = legacyBrainPayloadBytes + brainIdentityBytes;
+constexpr size_t statisticalBrainPayloadBytes = brainIdentityBytes + brainHistoryBytes + contextActionCount * statisticalBrainEntryBytes;
+constexpr size_t brainPayloadBytes = brainIdentityBytes + brainHistoryBytes + contextActionCount * brainEntryBytes;
 constexpr size_t brainFileBytes = brainHeaderBytes + brainPayloadBytes;
 constexpr char brainFolder[] = "/WaddleBrain";
 constexpr char brainExports[] = "/WaddleBrain/Exports";
@@ -45,6 +50,7 @@ struct BrainSnapshot {
 
 struct BrainInfo {
     BrainSlot state = BrainSlot::Missing;
+    uint16_t format = 0;
     uint64_t generation = 0;
     uint32_t crc = 0;
 };
@@ -95,7 +101,7 @@ private:
                 const BrainHistory& history, uint32_t now);
     bool exportBrain(BrainFiles& files, const LiveLearning& learning);
     bool replace(BrainFiles& files, LiveLearning& learning, BrainCommand action, uint32_t now);
-    bool clearSlot(BrainFiles& files, const char* path, BrainSlot slot);
+    bool clearSlot(BrainFiles& files, const char* path, const BrainInfo& slot);
     bool promote(BrainFiles& files, const BrainInfo& primary, const BrainInfo& previous);
 };
 

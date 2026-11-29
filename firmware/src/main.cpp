@@ -20,6 +20,8 @@
 #include "SurveyClock.h"
 #include "SignalHistory.h"
 #include "UsbRecordings.h"
+#include "WaddleLifeStore.h"
+#include "WaddleMood.h"
 
 namespace {
 constexpr int sdCs = 12;
@@ -37,7 +39,7 @@ constexpr uint32_t imuSampleMs = 50;
 constexpr char sdMountPoint[] = "/sd";
 constexpr size_t keySize = 32;
 enum class ScanStage { Idle, Wifi, Bluetooth };
-enum class Screen { Dashboard, Map, Settings, Charging, Brain, DuckName };
+enum class Screen { Dashboard, Map, Settings, Charging, Brain, DuckName, DuckProfile };
 enum Key : uint32_t {
     Escape = 1 << 0, Up = 1 << 1, Down = 1 << 2, Left = 1 << 3,
     Right = 1 << 4, Enter = 1 << 5, Record = 1 << 6, Any = 1 << 7, MapKey = 1 << 8,
@@ -51,18 +53,31 @@ NmeaSurveyFields nmeaFields;
 Measurement<uint32_t> gpsSatellites;
 Measurement<float> gpsHdop;
 EnvironmentalTelemetry telemetry(fixMaxAgeMs);
+waddleBrain::EnvironmentalPerception perception;
 PerformanceEvaluator performance;
 waddleBrain::LiveLearning learning;
 waddleBrain::ShadowAdvisor shadow;
 waddleBrain::AutonomousController autonomous;
 waddleBrain::BrainStorage brain;
 waddleBrain::CardBrainFiles brainFiles(sdMountPoint);
+waddleBrain::CardBrainFiles lifeFiles(sdMountPoint);
+waddleLife::Life duckLife;
+waddleLife::WaddleMood duckMood;
+uint32_t lifeToken = 0, lastLifeTick = 0, lastLifeSave = 0, shownBadges = 0, warnedAt = 0, pressureAt = 0;
+bool duckWarned = false, recentPressure = false, lastContextKnown = false;
+uint8_t pressureWindows = 0;
+waddleBrain::ContextKey moodContext, establishedContext;
+OperatingProfile establishedProfile = OperatingProfile::Count;
+int duckProfilePage = 0, profileSelection = 0;
+bool resetLifePending = false;
 waddleBrain::BrainCommand brainCommand = waddleBrain::BrainCommand::None;
 bool saveBrainAfterWaddle = false;
-waddleBrain::ContextKey shadowStartContext;
+waddleBrain::ContextSnapshot shadowStartSnapshot, pendingActionSnapshot;
+uint32_t lastContextBatteryRead = 0, lastGpsService = 0;
 bool shadowWindowPending = false;
 OperatingProfiles profiles;
-bool profileSaved = true;
+bool profileSaved = true, applyingProfile = false;
+bool reportedRadiosUnavailable = false;
 auto& movement = telemetry.movement();
 RouteTrack route;
 SignalHistory signals;
@@ -137,9 +152,7 @@ bool hasFix() {
 }
 
 waddleBrain::ContextKey currentLearningContext(uint32_t now) {
-    const auto input = waddleBrain::makeLiveContext(now, movement.state(), telemetry.snapshot(),
-                                                   receivedNmea && now - lastNmea <= fixMaxAgeMs);
-    return learning.engine().classify(input);
+    return perception.snapshot(now).key();
 }
 
 FILE* openSessionFile(const char* path) {
@@ -148,10 +161,19 @@ FILE* openSessionFile(const char* path) {
     return fopen(fullPath, "w");
 }
 
-void noteSdError(uint32_t now) {
+void noteSdError(uint32_t now, bool stopping = false) {
+    using namespace waddleBrain;
     telemetry.noteSdWriteError(now);
     performance.observeSdError();
+    const auto action = stopping ? FailureSafety::StopRecording :
+        autonomous.running() ? FailureSafety::SuspendAutonomy : FailureSafety::None;
+    performance.recordFailure(observeFailure(FailureType::StorageIo, now, 0, applyingProfile), action);
     autonomous.signalRecordingFault();
+    if (recording) {
+        duckWarned = true;
+        warnedAt = now;
+        duckMood.react(now, waddleLife::Mood::Worried);
+    }
 }
 
 void closeEvaluationLog(uint32_t now, bool failed = false) {
@@ -165,7 +187,7 @@ void writeEvaluation(uint32_t now) {
     char row[1024], session[9];
     memcpy(session, logPath + 1, sizeof(session) - 1);
     session[sizeof(session) - 1] = '\0';
-    const size_t length = formatEvaluationRow(row, sizeof(row), session, sessionStart, performance.record());
+    const size_t length = formatEvaluationRow(row, sizeof(row), session, sessionStart, performance.record(), waddleBrain::learningDecisionName(learning.intakeStatus()));
     if (!length || fwrite(row, 1, length, evaluationFile) != length || fflush(evaluationFile) != 0) {
         closeEvaluationLog(now, true);
     }
@@ -221,7 +243,7 @@ void writeShadowEvent(uint32_t now, waddleBrain::ShadowEvent event) {
             return;
         }
     }
-    char row[448], session[9];
+    char row[1024], session[9];
     memcpy(session, logPath + 1, sizeof(session) - 1);
     session[sizeof(session) - 1] = '\0';
     const auto length = waddleBrain::formatShadowEvent(row, sizeof(row), session, sessionStart, now,
@@ -251,7 +273,7 @@ void writeAutonomousEvent(uint32_t now, const char* event) {
             return;
         }
     }
-    char row[448], session[9];
+    char row[1024], session[9];
     memcpy(session, logPath + 1, sizeof(session) - 1);
     session[sizeof(session) - 1] = '\0';
     const auto length = waddleBrain::formatAutonomousEvent(row, sizeof(row), session, sessionStart, now,
@@ -280,19 +302,37 @@ void serviceAutonomousFault(uint32_t now) {
     learning.returnToManual();
 }
 
-void publishEvaluation(uint32_t now, waddleBrain::FailureAttribution attribution = waddleBrain::FailureAttribution::Unconfirmed) {
+void publishEvaluation(uint32_t now) {
+    using namespace waddleBrain;
     const auto& evaluation = performance.record();
-    const bool confirmed = autonomous.observeFailure(evaluation, attribution);
-    const bool hasLearningEvent = learning.process(evaluation, confirmed ? attribution : waddleBrain::FailureAttribution::Unconfirmed);
+    if (autonomous.observeFailure(evaluation)) performance.markPublishedSafety(FailureSafety::StopAndCooldown);
+    const bool hasLearningEvent = learning.process(evaluation);
     if (hasLearningEvent) brain.markDirty(now);
-    if (evaluation.fullWindow && evaluation.reliability == ReliabilityConstraint::Failed && !confirmed)
-        autonomous.signalRecordingFault();
-    bool environmentChanged = evaluation.context.changes != 0;
-    if (const auto* decision = shadow.current()) {
-        const auto evaluated = learning.engine().classifyEvaluation(evaluation);
-        environmentChanged |= evaluation.fullWindow && decision->context.valid() && evaluated.valid() &&
-                              decision->context.index != evaluated.index;
+    const bool terminal = evaluation.attributedTerminal() && !evaluation.raw.sdErrors && !evaluation.raw.unconfirmed;
+    const bool accepted = hasLearningEvent && (learning.event().decision == LearningDecision::Accepted ||
+        learning.event().decision == LearningDecision::Negative);
+    duckLife.learn(evaluation.sessionToken, evaluation.sequence, accepted, terminal, learning.mode() == LearningMode::Autonomous);
+    if (terminal) {
+        duckWarned = true;
+        warnedAt = now;
+        duckMood.react(now, waddleLife::Mood::Worried);
+    } else if (evaluation.fullWindow) {
+        const bool strain = evaluation.raw.longestPollGapMs >= 600 ||
+            evaluation.raw.dropped || evaluation.raw.unconfirmed || evaluation.raw.sdErrors;
+        if (!strain) pressureWindows = 0;
+        else if (pressureWindows < 2) ++pressureWindows;
+        const bool pressure = pressureWindows >= 2 || evaluation.raw.stallMs >= 2500;
+        if (recentPressure && !pressure && accepted && now - pressureAt <= 125000)
+            duckMood.react(now, waddleLife::Mood::Relieved);
+        recentPressure = pressure;
+        pressureAt = now;
     }
+    if (evaluation.fullWindow && evaluation.reliability == ReliabilityConstraint::Failed && autonomous.running()) {
+        autonomous.signalRecordingFault();
+        performance.markPublishedSafety(FailureSafety::SuspendAutonomy);
+    }
+    const bool environmentChanged = evaluation.context.changes != 0 ||
+        (evaluation.fullWindow && !evaluation.context.stable());
     const bool hasShadowEvent = shadow.closeWindow(evaluation.startMs, evaluation.sequence, environmentChanged);
     writeEvaluation(now);
     if (hasLearningEvent) writeLearningEvent(now);
@@ -300,8 +340,25 @@ void publishEvaluation(uint32_t now, waddleBrain::FailureAttribution attribution
     if (autonomous.linkEvaluation(evaluation.startMs, evaluation.sequence)) writeAutonomousEvent(now, "evaluation");
 }
 
-void queueShadowWindow(waddleBrain::ContextKey context) {
-    shadowStartContext = context;
+void observeDuckDecision(const waddleBrain::ShadowDecision& decision, bool automatic, uint32_t now) {
+    using namespace waddleBrain;
+    const bool exploring = decision.recommendation.reason == RecommendationReason::Exploration;
+    const bool established = decision.context.valid() && decision.recommendation.strength == EvidenceStrength::Established &&
+        decision.recommendation.reason == RecommendationReason::Exploitation;
+    duckLife.decision(lifeToken, decision.id, automatic, exploring, established);
+    if (established) {
+        if (establishedProfile != decision.recommendation.profile || establishedContext.index != decision.context.index)
+            duckMood.react(now, waddleLife::Mood::Confident);
+        establishedProfile = decision.recommendation.profile;
+        establishedContext = decision.context;
+    } else {
+        establishedProfile = OperatingProfile::Count;
+        if (exploring) duckMood.react(now, waddleLife::Mood::Curious);
+    }
+}
+
+void queueShadowWindow(const waddleBrain::ContextSnapshot& snapshot) {
+    shadowStartSnapshot = snapshot;
     shadowWindowPending = learning.mode() == waddleBrain::LearningMode::Shadow ||
                           learning.mode() == waddleBrain::LearningMode::Autonomous;
 }
@@ -311,8 +368,9 @@ void issueShadowDecision(uint32_t now) {
     shadowWindowPending = false;
     const auto start = performance.windowStartMs();
     if (recording && now - start <= 1000 &&
-        shadow.openWindow(start, now, shadowStartContext, profiles.current(), learning)) {
+        shadow.openWindow(start, now, shadowStartSnapshot.key(), profiles.current(), learning)) {
         if (!shadow.eventDecision().recommendation.isFallback()) brain.markDirty(now);
+        observeDuckDecision(shadow.eventDecision(), false, now);
         writeShadowEvent(now, waddleBrain::ShadowEvent::Decision);
     }
 }
@@ -327,26 +385,36 @@ void issueAutonomousDecision(uint32_t now) {
     if (!safety && now - start > 1000) return;
     const auto available = availableProfiles();
     const auto eligible = available & ~autonomous.restrictedProfiles(now);
-    const auto context = safety ? currentLearningContext(now) : shadowStartContext;
+    const auto decisionSnapshot = safety ? perception.snapshot(now) : shadowStartSnapshot;
+    const auto context = decisionSnapshot.key();
     const auto proposal = waddleBrain::makeProfileRecommendation(start, now, context, profiles.current(), learning, eligible);
     if (!proposal.recommendation.isFallback()) brain.markDirty(now);
     if (!autonomous.consider(proposal, now, available, profiles.requested() != profiles.current(), safety)) return;
+    if (!safety) observeDuckDecision(autonomous.decision().proposal, true, now);
     if (autonomous.pending()) {
+        pendingActionSnapshot = decisionSnapshot;
         const bool accepted = profiles.request(autonomous.decision().requested);
         autonomous.requestResult(accepted);
-        if (!accepted) profiles.cancelPending();
+        if (!accepted) {
+            profiles.cancelPending();
+            performance.recordFailure(waddleBrain::observeFailure(waddleBrain::FailureType::ProfileTransition,
+                                                                  now, 0, true));
+        }
     }
     writeAutonomousEvent(now, safety ? "safety_fallback" : "decision");
     if (!autonomous.running()) learning.returnToManual();
 }
 
 void advanceEvaluation(uint32_t now) {
-    if (!performance.advance(now)) return;
+    if (performance.progressMs(now) < performance.windowMs()) return;
+    const auto closing = perception.snapshot(now);
+    if (!performance.advance(now, &closing)) return;
     const uint32_t start = performance.windowStartMs();
-    const auto context = now - start <= 1000 ? currentLearningContext(now) : waddleBrain::ContextKey{};
+    const auto snapshot = now - start <= waddleBrain::contextSampleMs ? perception.snapshot(now) : waddleBrain::ContextSnapshot{};
     publishEvaluation(now);
-    learning.openWindow(start, context);
-    queueShadowWindow(context);
+    performance.setOpeningContext(snapshot);
+    learning.openWindow(start, snapshot.key(), profiles.current());
+    queueShadowWindow(snapshot);
 }
 
 bool writeObservation(const char* row, int length, size_t capacity) {
@@ -379,11 +447,12 @@ void closeTelemetryLog(uint32_t now, bool failed = false) {
 void writeTelemetrySnapshot(uint32_t now, TelemetryEvent event = TelemetryEvent::Snapshot,
                             OperatingProfile previous = OperatingProfile::Count) {
     if (!telemetryFile) return;
-    char row[576], session[9];
+    char row[768], session[9];
     memcpy(session, logPath + 1, sizeof(session) - 1);
     session[sizeof(session) - 1] = '\0';
     const size_t length = formatTelemetryRow(row, sizeof(row), session, now - sessionStart,
-                                             telemetry.snapshot(), profiles.usage(now), event, previous);
+                                             telemetry.snapshot(), profiles.usage(now), event, perception.snapshot(now), previous,
+                                             performance.attemptedCount());
     if (!length || fwrite(row, 1, length, telemetryFile) != length || fflush(telemetryFile) != 0) {
         closeTelemetryLog(now, true);
         return;
@@ -407,12 +476,19 @@ void serviceTelemetry(uint32_t now, OperatingProfile previous = OperatingProfile
             telemetry.observeAcceleration(now, data.accel.x, data.accel.y, data.accel.z);
         }
     }
-    if (profileChanged || now - lastBatteryRead >= 5000) {
+    const bool contextBatteryDue = now - lastContextBatteryRead >= waddleBrain::contextBatterySampleMs;
+    if (profileChanged || contextBatteryDue || now - lastBatteryRead >= 5000) {
         batteryPercent = M5Cardputer.Power.getBatteryLevel();
         const int millivolts = M5Cardputer.Power.getBatteryVoltage();
         telemetry.observeBattery(now, batteryPercent, millivolts);
-        performance.observeBattery(batteryPercent, millivolts);
-        lastBatteryRead = now;
+        if (profileChanged || now - lastBatteryRead >= 5000) {
+            performance.observeBattery(batteryPercent, millivolts);
+            lastBatteryRead = now;
+        }
+        if (contextBatteryDue) {
+            perception.observeBattery(now, batteryPercent);
+            lastContextBatteryRead = now;
+        }
     }
     const bool snapshotDue = recording && telemetryFile && now - lastTelemetryWrite >= config.telemetryLogMs;
     if (profileChanged || snapshotDue || now - lastTelemetryUpdate >= config.telemetryUpdateMs) refreshTelemetry(now);
@@ -429,22 +505,35 @@ bool applyProfile(uint32_t now) {
     }
     const auto previous = profiles.current();
     const bool automatic = autonomous.pending();
-    if (automatic && !autonomous.validatePending(now, currentLearningContext(now), profiles.requested(),
+    const auto current = perception.snapshot(now);
+    if (automatic && !autonomous.validatePending(now, current.key(), profiles.requested(),
                                                    availableProfiles())) {
         profiles.cancelPending();
         writeAutonomousEvent(now, "request_cancelled");
         return false;
     }
+    if (profiles.requested() != profiles.current() &&
+        (autonomous.restrictedProfiles(now) & waddleBrain::profileAction(profiles.requested()))) {
+        profiles.cancelPending();
+        status = "Profile cooling down";
+        return false;
+    }
     if (!profiles.applyPending(now, scanStage == ScanStage::Idle)) return false;
-    const auto context = currentLearningContext(now);
+    applyingProfile = true;
+    const auto opening = automatic ? pendingActionSnapshot : current;
+    const auto context = opening.key();
     if (!automatic && shadow.manualTransition(previous, profiles.current(), context))
         writeShadowEvent(now, waddleBrain::ShadowEvent::Followed);
     if (performance.cut(now, EvaluationEnd::ProfileChange, profiles.current())) publishEvaluation(now);
-    learning.openWindow(performance.windowStartMs(), context);
-    queueShadowWindow(context);
+    performance.setOpeningContext(opening);
+    learning.openWindow(performance.windowStartMs(), context, profiles.current());
+    queueShadowWindow(opening);
     if (automatic) {
         autonomous.transitionApplied(now, profiles.current(), performance.windowStartMs());
-        if (autonomous.decision().outcome == waddleBrain::AutoOutcome::Applied) brain.autonomousTransition(now);
+        if (autonomous.decision().outcome == waddleBrain::AutoOutcome::Applied) {
+            brain.autonomousTransition(now);
+            duckLife.transition(lifeToken, autonomous.decision().proposal.id);
+        }
         shadowWindowPending = false;
         writeAutonomousEvent(now, "transition");
     } else {
@@ -452,7 +541,11 @@ bool applyProfile(uint32_t now) {
     }
     telemetry.setOperatingProfile(profiles.current());
     profileSaved = automatic || deviceSettings::saveProfile(profiles.current());
+    if (!profileSaved)
+        performance.recordFailure(waddleBrain::observeFailure(waddleBrain::FailureType::ProfileTransition,
+                                                              millis(), 0, true));
     serviceTelemetry(now, previous);
+    applyingProfile = false;
     return true;
 }
 
@@ -487,7 +580,7 @@ bool writeSessionSummary() {
     return true;
 }
 
-void finishSession(const char* message, bool saveDistance = true) {
+void finishSession(const char* message, bool saveDistance = true, bool userRequested = true) {
     const uint32_t now = millis();
     bool interrupted = !saveDistance;
     if (recording) {
@@ -499,12 +592,12 @@ void finishSession(const char* message, bool saveDistance = true) {
     if (recording && logFile && saveDistance) {
         if (!writeSessionSummary() || !syncObservations()) {
             message = "SD write failed";
-            noteSdError(now);
+            noteSdError(now, true);
             interrupted = true;
         }
     }
     if (logFile && fclose(logFile) != 0 && !interrupted) {
-        if (recording) noteSdError(now);
+        if (recording) noteSdError(now, true);
         message = "SD write failed";
         interrupted = true;
     }
@@ -516,6 +609,8 @@ void finishSession(const char* message, bool saveDistance = true) {
         serviceAutonomousFault(now);
         if (autonomous.pending()) cancelAutonomous(now, waddleBrain::AutoReason::SessionEnded, "session_ended");
         if (!interrupted) advanceEvaluation(now);
+        if (userRequested && saveDistance)
+            performance.recordFailure(waddleBrain::observeFailure(waddleBrain::FailureType::UserStop, now));
         if (performance.cut(now, interrupted ? EvaluationEnd::Interrupted : EvaluationEnd::SessionEnd,
                             profiles.current())) publishEvaluation(now);
     }
@@ -534,6 +629,26 @@ void finishSession(const char* message, bool saveDistance = true) {
     if (recording && !interrupted && (scans || route.size())) brain.waddleCompleted(now);
     if (recording && brain.dirty() && !interrupted) saveBrainAfterWaddle = true;
     if (interrupted) saveBrainAfterWaddle = false;
+    if (recording) {
+        const auto utc = surveyClock::utcSeconds();
+        const auto fresh = surveyClock::utcFresh();
+        duckLife.tick(now, utc, fresh);
+        const auto& traveled = movement.statistics().distanceMeters;
+        waddleLife::Outing outing;
+        outing.elapsedMs = finishedElapsedMs;
+        outing.meters = route.distanceMeters();
+        outing.walking = traveled[unsigned(MovementMode::Warwalking)];
+        outing.cycling = traveled[unsigned(MovementMode::Warcycling)];
+        outing.driving = traveled[unsigned(MovementMode::Wardriving)];
+        outing.resting = traveled[unsigned(MovementMode::Resting)];
+        outing.interrupted = interrupted;
+        outing.savedEvidence = scans || route.size();
+        if (duckLife.finish(lifeToken, outing, fresh ? utc : 0)) duckMood.react(now, waddleLife::Mood::Proud);
+        else if (interrupted) duckMood.react(now, waddleLife::Mood::Worried);
+        lifeToken = 0;
+        pressureWindows = 0;
+        lastContextKnown = recentPressure = false;
+    }
     autonomous.endSession();
     recording = false;
     discardScan = scanStage != ScanStage::Idle;
@@ -544,8 +659,8 @@ void finishSession(const char* message, bool saveDistance = true) {
 }
 
 void storageError() {
-    if (recording) noteSdError(millis());
-    finishSession("SD write failed", false);
+    if (recording) noteSdError(millis(), true);
+    finishSession("SD write failed", false, false);
     SD.end();
     sdMounted = false;
     brain.failedMount(millis());
@@ -585,7 +700,69 @@ bool serviceBrain(uint32_t now) {
     return screen == Screen::Brain && brainPage == brainManagementPage;
 }
 
+waddleLife::Snapshot duckSnapshot(uint32_t now) {
+    waddleLife::Snapshot snapshot;
+    snapshot.history = duckLife.history();
+    snapshot.generation = duckLife.generation();
+    snapshot.capturedUtc = surveyClock::utcFresh() ? surveyClock::utcSeconds() : 0;
+    snapshot.food = surveyClock::foodPoints();
+    snapshot.mood = duckMood.current(now);
+    strcpy(snapshot.name, duckName);
+    return snapshot;
+}
+
+void serviceDuck(uint32_t now) {
+    using namespace waddleLife;
+    if (now - lastLifeTick < 1000) return;
+    lastLifeTick = now;
+    const auto utc = surveyClock::utcSeconds();
+    const bool fresh = surveyClock::utcFresh();
+    duckLife.tick(now, utc, fresh);
+    const auto& history = duckLife.history();
+    MoodInput input;
+    input.food = surveyClock::foodPoints();
+    input.idle = duckLife.inactivity(utc, fresh);
+    input.outings = history.meaningful;
+    input.surveying = recording;
+    input.surveyingSeconds = recording ? (now - sessionStart) / 1000 : 0;
+    input.movement = movement.state().mode;
+    input.charging = screen == Screen::Charging;
+    input.gpsFix = !input.charging && hasFix();
+    input.batteryLow = batteryPercent >= 0 && batteryPercent < 20;
+    input.pressure = recording && recentPressure && now - pressureAt <= 90000;
+    if (duckWarned && now - warnedAt >= 12000) duckWarned = false;
+    input.warning = duckWarned;
+    if (recording) {
+        const auto key = currentLearningContext(now);
+        input.contextKnown = key.valid();
+        if (input.contextKnown) {
+            const bool changed = !lastContextKnown || key.index != moodContext.index;
+            uint64_t evidence = 0;
+            for (uint8_t i = 0; i < profileCount; ++i)
+                evidence += learning.engine().inspect(key, static_cast<OperatingProfile>(i))->experiences;
+            input.unfamiliar = evidence < 9;
+            if (changed && input.unfamiliar && input.surveyingSeconds >= 45) duckMood.react(now, Mood::Curious);
+            moodContext = key;
+        }
+        lastContextKnown = input.contextKnown;
+    } else lastContextKnown = false;
+    duckMood.tick(now, input);
+    if (history.badges & ~shownBadges) duckMood.react(now, Mood::Proud);
+    shownBadges = history.badges;
+    if (recording || scanStage != ScanStage::Idle || usbRecordings::busy() || !duckLife.dirty()) return;
+    const auto elapsed = now - lastLifeSave;
+    if (!duckLife.urgent() && elapsed < 300000) return;
+    if (elapsed < 10000) return;
+    lastLifeSave = now;
+    auto snapshot = duckSnapshot(now);
+    saveLife(duckLife, snapshot);
+}
+
 void startSession() {
+    if (autonomous.restrictedProfiles(millis()) & waddleBrain::profileAction(profiles.current())) {
+        status = "Profile cooling down";
+        return;
+    }
     if (!radioReady && bleSurvey::state() == bleSurvey::State::Unavailable) {
         status = "Radios unavailable";
         return;
@@ -598,9 +775,10 @@ void startSession() {
     char path[sizeof(logPath)], telemetryPath[sizeof(logPath)], evaluationPath[sizeof(logPath)],
          learningPath[sizeof(logPath)], shadowPath[sizeof(logPath)], autonomousPath[sizeof(logPath)];
     bool available = false;
+    uint32_t sessionId = 0;
     for (int attempt = 0; attempt < 12; ++attempt) {
-        snprintf(path, sizeof(path), "/R%07lX.CSV",
-                 static_cast<unsigned long>(esp_random() & 0x0fffffff));
+        sessionId = esp_random() & 0x0fffffffu;
+        snprintf(path, sizeof(path), "/R%07lX.CSV", static_cast<unsigned long>(sessionId));
         memcpy(telemetryPath, path, sizeof(telemetryPath));
         memcpy(evaluationPath, path, sizeof(evaluationPath));
         memcpy(learningPath, path, sizeof(learningPath));
@@ -637,20 +815,29 @@ void startSession() {
     esp_fill_random(sessionKey, sizeof(sessionKey));
     sessionStart = millis();
     telemetry.beginSession(sessionStart);
+    perception.beginSession();
     profiles.beginSession(sessionStart);
-    performance.beginSession(sessionStart, profiles.current());
-    const auto context = currentLearningContext(sessionStart);
+    performance.beginSession(sessionStart, profiles.current(), sessionId + 1);
+    const auto opening = perception.snapshot(sessionStart);
+    performance.setOpeningContext(opening);
     brain.cancelConfirmation();
-    learning.beginSession(sessionStart, context);
+    learning.beginSession(sessionStart, opening.key(), profiles.current(), sessionId + 1);
     shadow.beginSession(sessionStart);
     autonomous.beginSession(sessionStart, sessionStart - profiles.usage(sessionStart).activeMs);
-    queueShadowWindow(context);
+    lifeToken = sessionId + 1;
+    duckLife.startOuting(lifeToken);
+    establishedProfile = OperatingProfile::Count;
+    const auto away = duckLife.inactivity(surveyClock::utcSeconds(), surveyClock::utcFresh());
+    duckMood.react(sessionStart, (away.known && away.seconds >= waddleLife::daySeconds) ||
+        duckLife.history().meaningful >= 10 ? waddleLife::Mood::Adventurous : waddleLife::Mood::Excited);
+    queueShadowWindow(opening);
     learningLogFailed = false;
     shadowLogFailed = false;
     autonomousLogFailed = false;
     lastTelemetryWrite = sessionStart;
     telemetryFile = openSessionFile(telemetryPath);
     if (!telemetryFile || fputs(telemetryCsvHeader, telemetryFile) < 0) closeTelemetryLog(sessionStart, true);
+    reportedRadiosUnavailable = false;
     evaluationFile = openSessionFile(evaluationPath);
     if (!evaluationFile || fputs(evaluationCsvHeader, evaluationFile) < 0) closeEvaluationLog(sessionStart, true);
     finishedElapsedMs = 0;
@@ -761,9 +948,12 @@ bool preparePrefix(uint32_t now) {
     return length > 0 && static_cast<size_t>(length) < sizeof(scanPrefix);
 }
 
-void noteDropped(uint32_t now, uint32_t count) {
+void noteDropped(uint32_t now, uint32_t count, waddleBrain::FailureType source) {
+    if (!count) return;
     telemetry.noteDropped(now, count);
     performance.observeRecords(0, count);
+    if (source != waddleBrain::FailureType::None)
+        performance.recordFailure(waddleBrain::observeFailure(source, now, count));
 }
 
 void saveDetections(unsigned logged, unsigned unique, uint32_t& total, uint32_t now) {
@@ -790,7 +980,7 @@ void logWifi(int count, uint32_t now) {
     unsigned logged = 0, unique = 0;
     // Arduino ESP32's result accessors in this core take an 8-bit index.
     constexpr int maxIndexedResults = UINT8_MAX + 1;
-    if (count > maxIndexedResults) noteDropped(now, count - maxIndexedResults);
+    if (count > maxIndexedResults) noteDropped(now, count - maxIndexedResults, waddleBrain::FailureType::RadioBuffer);
     RadioScanStats stats;
     for (int i = 0; i < count && i < maxIndexedResults; ++i) {
         const auto index = static_cast<uint8_t>(i);
@@ -803,7 +993,7 @@ void logWifi(int count, uint32_t now) {
         if (!address || channel < 1 || channel > 14 || rssi < -127 || rssi > 0) continue;
         stats.add(rssi);
         if (!networkId(address, 1, id, key)) {
-            noteDropped(now, 1);
+            noteDropped(now, 1, waddleBrain::FailureType::Identifier);
             continue;
         }
         char channelText[3];
@@ -817,11 +1007,11 @@ void logWifi(int count, uint32_t now) {
         const auto novelty = signals.observe(key, roundPlace, longitudeScale);
         if (novelty == SignalHistory::Full) {
             indexFull = true;
-            noteDropped(now, 1);
+            noteDropped(now, 1, waddleBrain::FailureType::IndexCapacity);
         }
         if (novelty == SignalHistory::Duplicate || novelty == SignalHistory::Full) continue;
         if (!writeReading(scanPrefix, id, channelText, rssi, "wifi")) {
-            noteDropped(now, 1);
+            noteDropped(now, 1, waddleBrain::FailureType::None);
             performance.observeRecords(0, 0, logged);
             storageError();
             return;
@@ -830,6 +1020,7 @@ void logWifi(int count, uint32_t now) {
         if (novelty == SignalHistory::FirstSeen) ++unique;
     }
     telemetry.observeRadioScan(now, RadioSource::Wifi, stats);
+    perception.observeScan(RadioSource::Wifi, stats.observations, now - scanStart, count > maxIndexedResults);
     performance.observeResultWork(micros() - workStart);
     saveDetections(logged, unique, wifiTotal, now);
 }
@@ -839,7 +1030,7 @@ void logBluetooth(uint32_t now) {
     roundMeasured = true;
     unsigned logged = 0, unique = 0;
     const size_t count = bleSurvey::count();
-    noteDropped(now, bleSurvey::overflowCount());
+    noteDropped(now, bleSurvey::overflowCount(), waddleBrain::FailureType::RadioBuffer);
     RadioScanStats stats;
     for (size_t i = 0; i < count; ++i) {
         const auto& result = bleSurvey::observation(i);
@@ -847,7 +1038,7 @@ void logBluetooth(uint32_t now) {
         uint64_t key;
         stats.add(result.rssi);
         if (!networkId(result.address, 2, id, key)) {
-            noteDropped(now, 1);
+            noteDropped(now, 1, waddleBrain::FailureType::Identifier);
             continue;
         }
         if (!preparePrefix(now)) {
@@ -859,11 +1050,11 @@ void logBluetooth(uint32_t now) {
         const auto novelty = signals.observe(key, roundPlace, longitudeScale);
         if (novelty == SignalHistory::Full) {
             indexFull = true;
-            noteDropped(now, 1);
+            noteDropped(now, 1, waddleBrain::FailureType::IndexCapacity);
         }
         if (novelty == SignalHistory::Duplicate || novelty == SignalHistory::Full) continue;
         if (!writeReading(scanPrefix, id, "", result.rssi, "ble")) {
-            noteDropped(now, 1);
+            noteDropped(now, 1, waddleBrain::FailureType::None);
             performance.observeRecords(0, 0, logged);
             storageError();
             return;
@@ -872,6 +1063,7 @@ void logBluetooth(uint32_t now) {
         if (novelty == SignalHistory::FirstSeen) ++unique;
     }
     telemetry.observeRadioScan(now, RadioSource::Ble, stats);
+    perception.observeScan(RadioSource::Ble, stats.observations, now - scanStart, bleSurvey::overflowCount() != 0);
     performance.observeResultWork(micros() - workStart);
     saveDetections(logged, unique, bluetoothTotal, now);
 }
@@ -879,6 +1071,7 @@ void logBluetooth(uint32_t now) {
 void finishRound(uint32_t now) {
     if (recording && !discardScan) {
         telemetry.endScanCycle(now);
+        perception.finishRound(now);
         if (evaluationCycleRunning) performance.observeScanCycle(millis() - evaluationCycleStart);
         if (indexFull) status = "Signal index full";
         else if (roundSawSignal && !roundSaved) status = "Signals already seen";
@@ -898,13 +1091,20 @@ void beginScanCycle(uint32_t now) {
 }
 
 void startBluetooth(uint32_t now) {
+    if (recording) advanceEvaluation(millis());
+    const uint32_t requestedAt = millis();
     if (recording && !discardScan && bleSurvey::start()) {
+        performance.startRadio(requestedAt);
         beginScanCycle(now);
         beginRadioSample(now);
         bluetoothStart = now;
         scanStage = ScanStage::Bluetooth;
         status = "Listening for BLE";
-    } else finishRound(now);
+    } else {
+        if (recording && !discardScan)
+            performance.recordFailure(waddleBrain::observeFailure(waddleBrain::FailureType::BleScan, requestedAt));
+        finishRound(now);
+    }
 }
 
 void serviceScan(uint32_t now) {
@@ -915,9 +1115,12 @@ void serviceScan(uint32_t now) {
             bleSurvey::disable();
         }
         if (recording && !discardScan) {
+            performance.endRadio(now, RadioSource::Ble, scan == bleSurvey::State::Complete);
             if (scan == bleSurvey::State::Complete) logBluetooth(now);
             else {
                 performance.observeScanFailure();
+                performance.recordFailure(waddleBrain::observeFailure(waddleBrain::FailureType::BleScan,
+                                                                      now, now - bluetoothStart));
                 status = roundSaved ? "Wi-Fi saved" : "BLE scan retry";
             }
         }
@@ -928,9 +1131,12 @@ void serviceScan(uint32_t now) {
         const int count = passiveWifi::pollScan();
         if (count == passiveWifi::scanRunning) return;
         if (recording && !discardScan) {
+            performance.endRadio(now, RadioSource::Wifi, count >= 0);
             if (count >= 0) logWifi(count, now);
             else {
                 performance.observeScanFailure();
+                performance.recordFailure(waddleBrain::observeFailure(waddleBrain::FailureType::WifiScan,
+                                                                      now, now - scanStart));
                 status = "Wi-Fi scan retry";
             }
         }
@@ -941,13 +1147,18 @@ void serviceScan(uint32_t now) {
     if (!recording || now - lastScanEnd < profiles.configuration().scanRestMs) return;
     discardScan = false;
     roundMeasured = roundSaved = roundSawSignal = indexFull = false;
+    perception.beginRound();
     beginRadioSample(now);
     if (radioReady && passiveWifi::startScan()) {
+        performance.startRadio(now);
         beginScanCycle(now);
         scanStage = ScanStage::Wifi;
         status = "Listening for Wi-Fi";
     } else {
-        if (radioReady) performance.observeScanFailure();
+        if (radioReady) {
+            performance.observeScanFailure();
+            performance.recordFailure(waddleBrain::observeFailure(waddleBrain::FailureType::WifiScan, now));
+        }
         status = "Wi-Fi scan retry";
         startBluetooth(now);
     }
@@ -1080,8 +1291,83 @@ bool handleDuckNameKeys(uint32_t pressed) {
     return redraw;
 }
 
+bool handleDuckProfileKeys(uint32_t pressed) {
+    using namespace waddleLife;
+    const auto now = millis();
+    const bool idle = !recording && scanStage == ScanStage::Idle && !usbRecordings::busy();
+    if (pressed & Escape) {
+        if (resetLifePending) resetLifePending = false;
+        else screen = Screen::Settings;
+        settingsMessage = "";
+        return true;
+    }
+    if (resetLifePending) {
+        if (!(pressed & Enter)) return false;
+        resetLifePending = false;
+        if (!idle) { settingsMessage = "Stop the waddle first"; return true; }
+        const auto previous = duckLife;
+        duckLife.reset(now);
+        auto snapshot = duckSnapshot(now);
+        if (saveLife(duckLife, snapshot)) {
+            shownBadges = 0;
+            settingsMessage = "Personal statistics reset";
+        } else {
+            duckLife = previous;
+            settingsMessage = "Reset could not be saved";
+        }
+        lastLifeSave = now;
+        return true;
+    }
+    if (pressed & (Left | Right)) {
+        duckProfilePage = (duckProfilePage + duckProfilePages + (pressed & Left ? -1 : 1)) % duckProfilePages;
+        profileSelection = 0;
+        settingsMessage = "";
+        return true;
+    }
+    if ((pressed & (Up | Down)) && (duckProfilePage == 3 || duckProfilePage == 4)) {
+        const int choices = duckProfilePage == 3 ? unsigned(Badge::Count) : 3;
+        profileSelection = (profileSelection + choices + (pressed & Up ? -1 : 1)) % choices;
+        return true;
+    }
+    if (duckProfilePage == 4 && (pressed & Enter)) {
+        duckLife.toggle(uint8_t(1) << profileSelection);
+        return true;
+    }
+    if (duckProfilePage == 0 && (pressed & Enter)) {
+        if (!idle) settingsMessage = "Stop the waddle for a snack";
+        else if (!duckLife.mealAllowed(now)) settingsMessage = "Snack is on cooldown";
+        else {
+            switch (surveyClock::feedDuck()) {
+                case surveyClock::Snack::Full: settingsMessage = "Food bowl is full"; break;
+                case surveyClock::Snack::StorageError: settingsMessage = "Food save failed"; break;
+                case surveyClock::Snack::Served:
+                    duckLife.fed(now);
+                    duckMood.react(now, Mood::Grateful);
+                    settingsMessage = "Thank you! +1 food";
+                    break;
+            }
+        }
+        return true;
+    }
+    if (duckProfilePage == 5 && (pressed & (ExportBrainKey | ResetBrainKey))) {
+        if (!idle) settingsMessage = "Stop the waddle first";
+        else if (pressed & ResetBrainKey) { resetLifePending = true; settingsMessage = ""; }
+        else if (!mountCard()) settingsMessage = "SD unavailable";
+        else {
+            duckLife.tick(now, surveyClock::utcSeconds(), surveyClock::utcFresh());
+            auto snapshot = duckSnapshot(now);
+            if (saveLife(duckLife, snapshot)) settingsMessage = exportLife(lifeFiles, snapshot);
+            else settingsMessage = "Profile save failed";
+            lastLifeSave = now;
+        }
+        return true;
+    }
+    return false;
+}
+
 bool handleKeys(uint32_t pressed) {
     if (screen == Screen::DuckName) return handleDuckNameKeys(pressed);
+    if (screen == Screen::DuckProfile) return handleDuckProfileKeys(pressed);
     if (!pressed) return false;
     if (screen == Screen::Charging) {
         if (pressed & (Any | Escape)) {
@@ -1097,7 +1383,7 @@ bool handleKeys(uint32_t pressed) {
             cancelAutonomous(now, waddleBrain::AutoReason::ManualOverride, "manual_override");
             learning.returnToManual();
         }
-        profiles.requestNext();
+        profiles.requestNext(availableProfiles() & ~autonomous.restrictedProfiles(millis()));
         return true;
     }
     if (pressed & LearningKey) {
@@ -1208,14 +1494,24 @@ bool handleKeys(uint32_t pressed) {
             settingsMessage = "";
             screen = Screen::DuckName;
             return true;
+        case deviceSettings::Setting::DuckProfile:
+            if (!(pressed & Enter)) return false;
+            duckProfilePage = profileSelection = 0;
+            resetLifePending = false;
+            settingsMessage = "";
+            screen = Screen::DuckProfile;
+            return true;
     }
     return false;
 }
 
 void draw() {
     const uint32_t now = millis();
+    const auto options = duckLife.history().options;
+    const bool personality = options & waddleLife::personalityBit;
+    const bool animate = !personality || (options & waddleLife::motionBit);
     if (screen == Screen::Charging) {
-        drawCharging(charge.status(), now);
+        drawCharging(charge.status(), animate ? now : 0);
         return;
     }
     if (screen == Screen::Map) {
@@ -1237,6 +1533,16 @@ void draw() {
         drawDuckName(duckNameDraft, settingsMessage);
         return;
     }
+    if (screen == Screen::DuckProfile) {
+        const uint32_t utc = surveyClock::utcSeconds();
+        const bool fresh = surveyClock::utcFresh();
+        const auto preference = recording && lastContextKnown && moodContext.index == establishedContext.index
+            ? establishedProfile : OperatingProfile::Count;
+        drawDuckProfile(duckLife.history(), duckLife.age(utc, fresh), duckLife.inactivity(utc, fresh),
+            duckMood.current(now), duckMood.feelings().energy, surveyClock::foodPoints(), batteryPercent,
+            duckName, profileName(preference), duckProfilePage, profileSelection, resetLifePending, settingsMessage);
+        return;
+    }
     if (screen == Screen::Settings) {
         drawSettings(selectedSetting, batteryPercent, recording, settingsMessage, duckName);
         return;
@@ -1248,7 +1554,38 @@ void draw() {
     drawDashboard({ now, wifiTotal, bluetoothTotal, scans, batteryPercent, satellites, bleReady, recording, fix, hadGpsFix && !fix,
                     receivedNmea && now - lastNmea <= fixMaxAgeMs, sdMounted, surveyClock::foodPoints(), surveyClock::foodProgress(),
                     logPath[0] ? logPath + 1 : "", usbRecordings::busy() ? "USB import" : status,
-                    duckName, movement.state().mode });
+                    duckName, movement.state().mode, duckMood.current(now), options });
+}
+void drawScheduledDashboard(uint32_t previousFrameAt) {
+    using namespace waddleBrain;
+    const auto started = millis();
+    const auto activeCadence = profiles.configuration().dashboardMs;
+    const auto baselineCadence = OperatingProfiles::available()[profileIndex(defaultProfile)].dashboardMs;
+    const auto age = started - previousFrameAt;
+    if (age < activeCadence || age >= baselineCadence || profiles.requested() != profiles.current()) {
+        draw();
+        return;
+    }
+    const auto before = perception.snapshot(started);
+    draw();
+    const auto ended = millis();
+    if (ended - started <= criticalForegroundGapMs) return;
+    ProfileWorkEvidence work;
+    work.durationMs = ended - started;
+    work.scheduleAgeMs = age;
+    work.activeIntervalMs = activeCadence;
+    work.baselineIntervalMs = baselineCadence;
+    work.isolated = true;  // Only the foreground dashboard draw ran inside this span.
+    const auto fault = observeScopedFailure(FailureType::ProfileDeadline, ended, work.durationMs, work);
+    if (!performance.terminate(fault, before)) {
+        performance.recordFailure(fault);
+        return;
+    }
+    publishEvaluation(ended);
+    cancelAutonomous(ended, AutoReason::ServiceDeadline, "profile_deadline");
+    learning.returnToManual();
+    finishSession("Survey paused: service deadline", true, false);
+    if (!(autonomous.restrictedProfiles(ended) & profileAction(defaultProfile))) profiles.request(defaultProfile);
 }
 }  // namespace
 
@@ -1269,17 +1606,26 @@ void setup() {
     status = waddleBrain::brainStatusText(brain.status());
     beginGps();
     surveyClock::begin();
+    uint64_t duckIdentity = 0;
+    esp_fill_random(&duckIdentity, sizeof(duckIdentity));
+    const auto lifeNow = millis();
+    waddleLife::loadLife(duckLife, lifeNow, duckIdentity);
+    shownBadges = duckLife.history().badges;
+    lastLifeSave = lifeNow - 10000;
     profiles.restore(deviceSettings::loadProfile(), millis());
     telemetry.setOperatingProfile(profiles.current());
     radioReady = passiveWifi::begin();
     bleSurvey::begin();
     lastBatteryRead = millis() - 5000;
+    lastContextBatteryRead = millis() - waddleBrain::contextBatterySampleMs;
+    lastGpsService = millis();
     lastTelemetryUpdate = millis() - profiles.configuration().telemetryUpdateMs;
     serviceTelemetry(millis());
     draw();
 }
 
 void loop() {
+    autonomous.expireFailureHistory(millis());
     if (recording) performance.observeLoop(millis(), Serial1.available() > 0);
     M5Cardputer.update();
     bool redraw = handleKeys(readKeys());
@@ -1297,6 +1643,10 @@ void loop() {
         }
     }
     if (screen != Screen::Charging) {
+        const uint32_t gpsPoll = millis();
+        const uint32_t gpsPollGap = gpsPoll - lastGpsService;
+        const bool delayedGps = gpsPollGap > waddleBrain::gpsSerialDelayMs && Serial1.available() > 0;
+        lastGpsService = gpsPoll;
         const uint32_t checksumsPassed = gps.passedChecksum();
         const uint32_t checksumsFailed = gps.failedChecksum();
         while (Serial1.available()) {
@@ -1324,32 +1674,42 @@ void loop() {
             }
         }
         movement.update(millis());
+        const uint32_t gpsNow = millis();
+        perception.observeGps(gpsNow, receivedNmea ? gpsNow - lastNmea : UINT32_MAX,
+                              gps.location.isValid() ? gps.location.age() : UINT32_MAX, delayedGps);
+        perception.observeMovement(movement.state());
         if (hasFix()) hadGpsFix = true;
         surveyClock::sync(gps);
         if (recording) {
             const uint32_t now = millis();
             advanceEvaluation(now);
+            performance.observeGpsStatus(now, perception.gpsObservation(), gpsPollGap);
             performance.observeGps(now, gps.location.age(), receivedNmea ? now - lastNmea : UINT32_MAX,
                                    gps.passedChecksum() - checksumsPassed, gps.failedChecksum() - checksumsFailed);
             if (performance.contextDue(now)) {
-                performance.observeContext(now, movement.state(), telemetry.snapshot(), ESP.getFreeHeap());
+                const auto snapshot = perception.snapshot(now);
+                performance.observeContext(now, movement.state(), telemetry.snapshot(), ESP.getFreeHeap(), snapshot);
                 if (waddleBrain::learnsFromEvaluation(learning.mode())) {
-                    const auto context = currentLearningContext(now);
-                    learning.observeContext(context);
-                    if (shadow.observeContext(context)) writeShadowEvent(now, waddleBrain::ShadowEvent::ContextStale);
+                    if (shadow.observeContext(snapshot.key())) writeShadowEvent(now, waddleBrain::ShadowEvent::ContextStale);
                 }
             }
         }
         logRoutePoint(millis());
-        if (recording && learning.mode() == waddleBrain::LearningMode::Autonomous &&
-            !radioReady && bleSurvey::state() == bleSurvey::State::Unavailable)
+        const bool radiosUnavailable = recording && !radioReady && bleSurvey::state() == bleSurvey::State::Unavailable;
+        if (radiosUnavailable && (!reportedRadiosUnavailable || autonomous.running())) {
+            using namespace waddleBrain;
+            performance.recordFailure(observeFailure(FailureType::RadiosUnavailable, millis()),
+                autonomous.running() ? FailureSafety::SuspendAutonomy : FailureSafety::None);
             autonomous.signalRecordingFault();
+        }
+        reportedRadiosUnavailable = radiosUnavailable;
         serviceAutonomousFault(millis());
         issueAutonomousDecision(millis());
         const bool profileChanged = applyProfile(millis());
         redraw |= profileChanged;
         issueShadowDecision(millis());
         if (!profileChanged) {
+            if (recording) advanceEvaluation(millis());
             serviceScan(millis());
             serviceTelemetry(millis());
         }
@@ -1358,18 +1718,27 @@ void loop() {
     redraw |= serviceBrain(millis());
     const uint32_t now = millis();
     const auto& config = profiles.configuration();
+    serviceDuck(now);
     if (now - lastClockUpdate >= config.foodClockMs) {
         lastClockUpdate = now;
         surveyClock::update();
     }
-    const bool due = screen == Screen::Brain ? now - lastDraw >= config.telemetryUpdateMs : screen == Screen::Map
+    const bool due = (screen == Screen::Brain || screen == Screen::DuckProfile) ? now - lastDraw >= config.telemetryUpdateMs : screen == Screen::Map
         ? (displayedRouteRevision != route.revision() || displayedRecording != recording ||
            displayedElapsedSeconds != elapsedSurveySeconds(now) ||
            displayedSpeedTenths != speedTenths()) && now - lastDraw >= config.mapDisplayMs
         : now - lastDraw >= (screen == Screen::Charging ? 500 : recording ? config.dashboardMs : config.idleDisplayMs);
     if (redraw || due) {
+        if (recording) {
+            advanceEvaluation(now);
+            performance.observeDisplayFrame();
+        }
+        const auto previousFrameAt = lastDraw;
         lastDraw = now;
-        draw();
+        if (recording && !redraw && screen == Screen::Dashboard &&
+            config.dashboardMs < OperatingProfiles::available()[profileIndex(defaultProfile)].dashboardMs)
+            drawScheduledDashboard(previousFrameAt);
+        else draw();
     }
     delay(screen == Screen::Charging ? 25 : config.loopDelayMs);
 }

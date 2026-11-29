@@ -45,12 +45,14 @@ uint8_t AutonomousController::restrictedProfiles(uint32_t now) const {
     return mask;
 }
 
-bool AutonomousController::observeFailure(const PerformanceEvaluation& evaluation, FailureAttribution attribution) {
-    if (!activeSession || attribution != FailureAttribution::ConfirmedForProfile ||
-        evaluation.reliability != ReliabilityConstraint::Failed || !evaluation.fullWindow ||
-        evaluation.reason != EvaluationEnd::Duration || !evaluation.sufficientEvidence || !evaluation.comparable ||
-        evaluation.context.changes || evaluation.raw.sdErrors || !profileAction(evaluation.profile) ||
-        !evaluation.reward.valid || evaluation.reward.value != 0 || evaluation.suitableForLearning ||
+void AutonomousController::expireFailureHistory(uint32_t now) {
+    for (auto& failure : failures) {
+        if (failure.count && now - failure.at >= config.recoveryMs) failure = Failure{};
+    }
+}
+
+bool AutonomousController::observeFailure(const PerformanceEvaluation& evaluation) {
+    if (!activeSession || !evaluation.attributedTerminal() || evaluation.raw.sdErrors ||
         evaluation.sequence <= lastFailureId) return false;
     lastFailureId = evaluation.sequence;
     auto& failure = failures[profileIndex(evaluation.profile)];
@@ -129,11 +131,17 @@ bool AutonomousController::consider(const ShadowDecision& proposal, uint32_t now
         return true;
     }
     if (!current.safetyFallback && proposal.recommendation.reason == RecommendationReason::Exploitation) {
-        const auto& proposed = proposal.estimates[profileIndex(target)];
-        const auto activeBit = profileAction(current.actual);
-        if (!proposed.experiences || (activeBit && proposal.estimates[profileIndex(current.actual)].experiences &&
-                !(proposed.estimatedReward - proposal.estimates[profileIndex(current.actual)].estimatedReward >
-                  config.minimumImprovement))) {
+        const auto utilityFor = [&](OperatingProfile profile) -> float {
+            const auto index = profileIndex(profile);
+            if (index >= profileCount) return -1;
+            const float policyUtility = proposal.recommendation.decisionUtility[index];
+            const auto& history = proposal.estimates[index];
+            if (policyUtility >= 0) return policyUtility;
+            return history.experiences ? history.estimatedReward : -1;
+        };
+        const float targetUtility = utilityFor(target);
+        const float actualUtility = utilityFor(current.actual);
+        if (targetUtility < 0 || (actualUtility >= 0 && !(targetUtility - actualUtility > config.minimumImprovement))) {
             block(AutoReason::InsufficientImprovement);
             return true;
         }
@@ -225,6 +233,7 @@ const char* autonomousReasonText(AutoReason reason) {
         case AutoReason::ModeExit: return "Autonomous mode exited";
         case AutoReason::SessionEnded: return "Waddle ended";
         case AutoReason::RecordingFault: return "Recording fault: manual control";
+        case AutoReason::ServiceDeadline: return "Profile service deadline: manual control";
         case AutoReason::NoSafeProfile: return "No safe automatic profile";
         case AutoReason::ReliabilityFallback: return "Recording reliability protection";
     }

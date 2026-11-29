@@ -2,7 +2,7 @@ WarWaddler for Windows
 ====================
 
 The application uses Windows system fonts and the .NET Framework supplied by supported Windows versions.
-The offline map grid, route styles, heatmaps, duck artwork, icon, and demo recording are part of WarWaddler.
+The offline map grid, route styles, heatmaps, duck artwork, and icon are part of WarWaddler.
 The optional streets layer displays OpenStreetMap tiles with on-screen attribution to OpenStreetMap contributors.
 See https://www.openstreetmap.org/copyright and https://operations.osmfoundation.org/policies/tiles/.
 

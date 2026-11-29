@@ -37,7 +37,7 @@ public:
     // Invalid input requests the Balanced fallback. The return value describes the input.
     bool request(OperatingProfile profile);
     void cancelPending() { pending = active; }
-    void requestNext();
+    void requestNext(uint8_t allowed = (1u << profileCount) - 1);
     // A request becomes active only between complete Wi-Fi/BLE rounds.
     bool applyPending(uint32_t now, bool betweenScanCycles);
     void beginSession(uint32_t now);

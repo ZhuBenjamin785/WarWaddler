@@ -1,10 +1,10 @@
 #include "SurveyClock.h"
 #include "DuckFood.h"
+#include "DuckCalendar.h"
 #include <Preferences.h>
 #include <TinyGPSPlus.h>
 #include <esp_timer.h>
 #include <string.h>
-#include <time.h>
 
 namespace surveyClock {
 namespace {
@@ -32,7 +32,8 @@ struct LegacyFoodRecord {
 Preferences settings;
 FoodRecord food{}, saved{};
 bool storageReady, hasSavedFood;
-uint32_t anchorUtc, anchorUptime, savedAt;
+uint32_t savedAt;
+waddleLife::DuckCalendar calendar;
 uint32_t undatedBoundary;
 uint32_t firstUndatedActivity;
 bool sawUndatedActivity;
@@ -40,16 +41,31 @@ bool sawUndatedActivity;
 uint32_t uptimeSeconds() { return static_cast<uint32_t>(esp_timer_get_time() / 1000000); }
 
 uint32_t utcNow() {
-    return anchorUtc ? anchorUtc + (uptimeSeconds() - anchorUptime) : 0;
+    return calendar.now(uptimeSeconds());
 }
 
-bool settleTimed(uint32_t now) {
+bool settleTimed(uint32_t now, uint32_t limit = UINT32_MAX) {
     if (food.idleBoundaryUtc == 0) return false;
     const uint32_t days = duckFood::daysBetween(food.idleBoundaryUtc, now);
     if (!days) return false;
-    food.points = duckFood::afterDecay(food.points, days);
+    food.points = duckFood::afterDecay(food.points, days < limit ? days : limit);
     food.idleBoundaryUtc += days * duckFood::secondsPerDay;
     return true;
+}
+
+void credit(int32_t earned, uint32_t now, uint32_t uptime) {
+    if (now) {
+        food.points = duckFood::add(food.points, earned);
+        food.idleBoundaryUtc = now;
+    } else {
+        if (!sawUndatedActivity) {
+            firstUndatedActivity = uptime;
+            sawUndatedActivity = true;
+        }
+        food.undatedActivity = 1;
+        food.undatedPoints = duckFood::add(food.undatedPoints, earned);
+        undatedBoundary = uptime;
+    }
 }
 
 bool settleUndated(uint32_t now) {
@@ -92,17 +108,19 @@ void begin() {
             }
         }
     }
-    setenv("TZ", "UTC0", 1);
-    tzset();
+    if (!waddleLife::validUtc(food.idleBoundaryUtc)) food.idleBoundaryUtc = 0;
 }
 
-void checkpoint() {
-    if (!storageReady || (hasSavedFood && memcmp(&saved, &food, sizeof(food)) == 0)) return;
+bool checkpoint() {
+    if (!storageReady) return false;
+    if (hasSavedFood && memcmp(&saved, &food, sizeof(food)) == 0) return true;
     if (settings.putBytes(foodKey, &food, sizeof(food)) == sizeof(food)) {
         saved = food;
         hasSavedFood = true;
         savedAt = uptimeSeconds();
+        return true;
     }
+    return false;
 }
 
 void update() {
@@ -111,35 +129,30 @@ void update() {
 }
 
 void sync(TinyGPSPlus& gps) {
-    if (!gps.date.isUpdated() || !gps.date.isValid() || !gps.time.isValid() || gps.time.age() > 2500) return;
-    tm utc{};
-    utc.tm_year = int(gps.date.year()) - 1900;
-    utc.tm_mon = int(gps.date.month()) - 1;
-    utc.tm_mday = gps.date.day();
-    utc.tm_hour = gps.time.hour();
-    utc.tm_min = gps.time.minute();
-    utc.tm_sec = gps.time.second();
-    if (utc.tm_year < 120 || utc.tm_mon < 0 || utc.tm_mon > 11 || utc.tm_mday < 1 || utc.tm_mday > 31)
-        return;
-    const time_t timestamp = mktime(&utc);
-    if (timestamp < 1577836800) return;
-    anchorUtc = static_cast<uint32_t>(timestamp);
-    anchorUptime = uptimeSeconds();
+    if (!gps.date.isUpdated() || !gps.date.isValid() || gps.date.age() > 2500 ||
+        !gps.time.isValid() || gps.time.age() > 2500) return;
+    const uint32_t uptime = uptimeSeconds();
+    const bool previouslyAnchored = calendar.now(uptime) != 0;
+    const auto candidate = waddleLife::calendarUtc(gps.date.year(), gps.date.month(), gps.date.day(),
+        gps.time.hour(), gps.time.minute(), gps.time.second());
+    if (!calendar.observe(candidate, uptime) || previouslyAnchored) return;
+    const auto anchor = calendar.now(uptime);
+    const uint32_t elapsedBeforeSync = uptime < anchor - waddleLife::earliestUtc ? uptime : anchor - waddleLife::earliestUtc;
+    constexpr uint32_t maxOfflineDays = 7;
     if (food.undatedActivity) {
-        settleUndated(anchorUptime);
-        // Use this boot as the time anchor if earlier undated activity predates it.
-        const uint32_t firstActivity = anchorUtc - (anchorUptime - firstUndatedActivity);
-        settleTimed(firstActivity);
+        settleUndated(uptime);
+        const auto sinceFirst = uptime - firstUndatedActivity;
+        settleTimed(anchor - (sinceFirst < elapsedBeforeSync ? sinceFirst : elapsedBeforeSync), maxOfflineDays);
         food.points = duckFood::add(food.points, food.undatedPoints);
-        food.idleBoundaryUtc = anchorUtc - (anchorUptime - undatedBoundary);
+        const auto sinceBoundary = uptime - undatedBoundary;
+        food.idleBoundaryUtc = anchor - (sinceBoundary < elapsedBeforeSync ? sinceBoundary : elapsedBeforeSync);
         food.undatedPoints = 0;
         food.undatedActivity = 0;
-        checkpoint();
-    } else if (!food.idleBoundaryUtc) {
-        food.idleBoundaryUtc = anchorUtc - anchorUptime;
-        checkpoint();
+    } else if (!food.idleBoundaryUtc || food.idleBoundaryUtc > anchor) {
+        food.idleBoundaryUtc = anchor - elapsedBeforeSync;
     }
-    update();
+    settleTimed(anchor, maxOfflineDays);
+    checkpoint();
 }
 
 void markDetections(uint32_t count, bool firstInSurvey) {
@@ -147,22 +160,28 @@ void markDetections(uint32_t count, bool firstInSurvey) {
     const uint64_t total = uint64_t(food.progress) + count;
     const uint32_t earned = duckFood::earned(total);
     food.progress = duckFood::progress(total);
-    const uint32_t now = utcNow(), uptime = uptimeSeconds();
-    if (now) {
-        food.points = duckFood::add(food.points, earned);
-        food.idleBoundaryUtc = now;
-    } else {
-        if (!sawUndatedActivity) {
-            firstUndatedActivity = uptime;
-            sawUndatedActivity = true;
-        }
-        food.undatedActivity = 1;
-        food.undatedPoints = duckFood::add(food.undatedPoints, earned);
-        undatedBoundary = uptime;
-    }
+    const uint32_t uptime = uptimeSeconds();
+    credit(earned, utcNow(), uptime);
     if (firstInSurvey || earned || uptime - savedAt >= saveInterval) checkpoint();
 }
 
+Snack feedDuck() {
+    update();
+    if (foodPoints() >= 12) return Snack::Full;
+    const auto before = food;
+    const auto boundary = undatedBoundary, first = firstUndatedActivity;
+    const bool activity = sawUndatedActivity;
+    credit(1, utcNow(), uptimeSeconds());
+    if (checkpoint()) return Snack::Served;
+    food = before;
+    undatedBoundary = boundary;
+    firstUndatedActivity = first;
+    sawUndatedActivity = activity;
+    return Snack::StorageError;
+}
+
+uint32_t utcSeconds() { return utcNow(); }
+bool utcFresh() { return calendar.fresh(uptimeSeconds()); }
 int32_t foodPoints() { return duckFood::add(food.points, food.undatedPoints); }
 uint32_t foodProgress() { return food.progress; }
 }

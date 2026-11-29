@@ -9,7 +9,9 @@ constexpr bool learnsFromEvaluation(LearningMode mode) {
 }
 enum class LearningDecision : uint8_t {
     Accepted, Negative, ModeChanged, Incomplete, IncompatibleReward, InsufficientEvidence,
-    ContextUnavailable, ContextChanged, UnconfirmedFailure, InvalidReward, InvalidProfile, CounterSaturated
+    ContextUnavailable, ContextChanged, UnconfirmedFailure, InvalidReward, InvalidProfile, CounterSaturated,
+    IncompatibleComposition, IncompatibleConfiguration, IncompatibleOutcome, ExternalFailure, ProfileMismatch,
+    DuplicateOutcome, WrongWindow, Disabled
 };
 
 struct LiveLearningCounts {
@@ -24,38 +26,45 @@ struct LearningEvent {
     ContextKey startContext, evaluatedContext;
     EvaluationScore reward;
     float confidence = 0;
-    uint16_t rewardVersion = 0;
+    uint32_t sessionToken = 0, compositionId = 0, configurationId = 0;
+    uint16_t rewardVersion = 0, outcomeVersion = 0;
     ReliabilityConstraint reliability = ReliabilityConstraint::Unknown;
     EvaluationEnd endReason = EvaluationEnd::SessionEnd;
+    EvaluationOutcome evaluatedOutcome = EvaluationOutcome::Unscored;
+    FailureAttribution attribution = FailureAttribution::None;
     LearningDecision decision = LearningDecision::Incomplete;
 };
 
 class LiveLearning {
 public:
+#ifdef WADDLEBRAIN_NATIVE_TESTS
+    explicit LiveLearning(const LearningConfig& config = {}, uint32_t seed = 1) : model(config, seed) {}
+#endif
     LearningMode mode() const { return currentMode; }
     void toggle();
     void returnToManual();
-    void beginSession(uint32_t start, ContextKey context);
-    void openWindow(uint32_t start, ContextKey context);
+    void beginSession(uint32_t start, ContextKey context, OperatingProfile profile, uint32_t token = 1);
+    void openWindow(uint32_t start, ContextKey context, OperatingProfile profile);
     void endSession();
-    void observeContext(ContextKey context);
-    bool process(const PerformanceEvaluation& evaluation,
-                 FailureAttribution attribution = FailureAttribution::Unconfirmed);
+    bool process(const PerformanceEvaluation& evaluation);
 
     const LearningEngine& engine() const { return model; }
-    Recommendation recommendForDecision(ContextKey context, uint8_t eligible = allProfileActions);
+    Recommendation recommendForDecision(ContextKey context, uint8_t eligible = allProfileActions, uint32_t now = 0);
     const LiveLearningCounts& totals() const { return lifetime; }
     const LiveLearningCounts& powerOnCounts() const { return powerOn; }
     uint32_t powerOnExploration() const { return bootExploration; }
     uint32_t powerOnExploitation() const { return bootExploitation; }
-    bool restoreKnowledge(const LearningEntry (&entries)[contextActionCount], const LearningStatistics& statistics,
-                          const LiveLearningCounts& totals);
     const LiveLearningCounts& sessionCounts() const { return session; }
     const EvaluationScore& latestAccepted() const { return lastAccepted; }
     ContextKey latestAcceptedContext() const { return lastAcceptedContext; }
     const LearningEvent& event() const { return lastEvent; }
+    LearningDecision intakeStatus() const { return lastIntake; }
 
 private:
+    friend class BrainStorage;
+    bool restoreKnowledge(const LearningEntry (&entries)[contextActionCount], const LearningStatistics& statistics,
+                          const LiveLearningCounts& totals);
+
     LearningEngine model;
     LearningMode currentMode = LearningMode::Manual;
     LiveLearningCounts lifetime, powerOn, session;
@@ -63,17 +72,16 @@ private:
     ContextKey lastAcceptedContext;
     LearningEvent lastEvent;
     ContextKey windowContext;
-    uint32_t windowStart = 0, lastEvaluationId = 0;
+    uint32_t windowStart = 0, lastEvaluationId = 0, lastClosedEnd = 0, sessionToken = 0;
+    OperatingProfile windowProfile = OperatingProfile::Count;
+    LearningDecision lastIntake = LearningDecision::WrongWindow;
     uint32_t bootExploration = 0, bootExploitation = 0;
-    uint16_t matchingSamples = 0, changedSamples = 0, unavailableSamples = 0;
     bool active = false, windowOpen = false, touchedLearning = false, modeChanged = false;
 
-    LearningDecision assess(const PerformanceEvaluation& evaluation, FailureAttribution attribution);
+    LearningDecision assess(const PerformanceEvaluation& evaluation);
     void setMode(LearningMode mode);
 };
 
-ContextInput makeLiveContext(uint32_t now, const EnvironmentState& movement, const TelemetrySnapshot& telemetry,
-                             bool receiverReporting);
 const char* learningModeName(LearningMode mode);
 const char* learningDecisionName(LearningDecision decision);
 extern const char learningCsvHeader[];

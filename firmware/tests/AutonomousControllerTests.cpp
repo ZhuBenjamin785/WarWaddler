@@ -1,3 +1,4 @@
+#include "ContextFixtures.h"
 #include "AutonomousController.h"
 
 #include <stdio.h>
@@ -10,6 +11,7 @@
 
 namespace {
 using namespace waddleBrain;
+using namespace contextFixtures;
 
 TEST_FUNCTION ShadowDecision choose(uint32_t time, OperatingProfile active, OperatingProfile next,
                                     RecommendationReason selection = RecommendationReason::Exploitation) {
@@ -47,7 +49,9 @@ TEST_FUNCTION bool safeTransitionAndDwell() {
         controller.dwellRemaining(244000) || controller.linkEvaluation(120000, 1) ||
         !controller.linkEvaluation(124000, 2) || controller.linkEvaluation(124000, 2)) return false;
 
-    proposal = choose(184000, profiles.current(), OperatingProfile::Economy);
+    proposal = choose(184000, profiles.current(), OperatingProfile::Economy, RecommendationReason::Exploration);
+    proposal.recommendation.bonus[profileIndex(OperatingProfile::Economy)] = .26f;
+    proposal.recommendation.decisionScore[profileIndex(OperatingProfile::Economy)] = 1.06f;
     return controller.consider(proposal, 184000, allProfileActions, false) &&
         controller.decision().reason == AutoReason::Dwell && !controller.pending() &&
         !controller.consider(proposal, 184002, allProfileActions, false) &&
@@ -62,7 +66,9 @@ TEST_FUNCTION bool improvementValidityAndProfileMasks() {
     proposal.estimates[profileIndex(defaultProfile)].estimatedReward = .78f;
     if (!controller.consider(proposal, 120000, allProfileActions, false) ||
         controller.decision().reason != AutoReason::InsufficientImprovement) return false;
-    proposal = choose(180000, defaultProfile, OperatingProfile::Economy);
+    proposal = choose(180000, defaultProfile, OperatingProfile::Economy, RecommendationReason::Exploration);
+    proposal.recommendation.bonus[profileIndex(OperatingProfile::Economy)] = .26f;
+    proposal.recommendation.decisionScore[profileIndex(OperatingProfile::Economy)] = 1.06f;
     if (!controller.consider(proposal, 180000, profileAction(defaultProfile), false) ||
         controller.decision().reason != AutoReason::Restricted) return false;
     proposal = choose(240000, defaultProfile, defaultProfile);
@@ -103,16 +109,26 @@ TEST_FUNCTION bool rejectedDelayedAndManualPending() {
     return controller.decision().reason == AutoReason::RequestRejected && !controller.counts().applied;
 }
 
+TEST_FUNCTION bool improvementUsesAdaptiveUtility() {
+    AutonomousController controller;
+    controller.enable();
+    controller.beginSession(120000, 0);
+    auto proposal = choose(120000, defaultProfile, OperatingProfile::Economy);
+    proposal.estimates[profileIndex(defaultProfile)].estimatedReward = .9f;
+    proposal.estimates[profileIndex(OperatingProfile::Economy)].estimatedReward = .4f;
+    proposal.recommendation.decisionUtility[profileIndex(defaultProfile)] = .5f;
+    proposal.recommendation.decisionUtility[profileIndex(OperatingProfile::Economy)] = .8f;
+    return controller.consider(proposal, 120000, allProfileActions, false) && controller.pending() &&
+        controller.decision().requested == OperatingProfile::Economy;
+}
+
 TEST_FUNCTION PerformanceEvaluation failure(uint32_t id, uint32_t end, OperatingProfile profile) {
     PerformanceEvaluation result;
     result.sequence = id;
     result.startMs = end - 60000;
     result.endMs = end;
     result.profile = profile;
-    result.reason = EvaluationEnd::Duration;
-    result.reliability = ReliabilityConstraint::Failed;
-    result.fullWindow = result.sufficientEvidence = result.comparable = true;
-    result.reward.set(0);
+    terminalOutcome(result);
     return result;
 }
 
@@ -121,23 +137,24 @@ TEST_FUNCTION bool quarantineAndSafetyFallback() {
     controller.enable();
     controller.beginSession(500000, 500000);
     auto bad = failure(1, 550000, OperatingProfile::Performance);
-    const auto confirmed = FailureAttribution::ConfirmedForProfile;
-    if (controller.observeFailure(bad, FailureAttribution::Unconfirmed) ||
-        controller.restrictedProfiles(550000)) return false;
+    const auto confirmed = bad.failure.primary;
+    bad.failure.primary = observeFailure(FailureType::StorageIo, bad.endMs);
+    if (controller.observeFailure(bad) || controller.restrictedProfiles(550000)) return false;
+    bad.failure.primary = confirmed;
     bad.raw.sdErrors = 1;
-    if (controller.observeFailure(bad, confirmed)) return false;
+    if (controller.observeFailure(bad)) return false;
     bad.raw.sdErrors = 0;
-    if (!controller.observeFailure(bad, confirmed) || controller.observeFailure(bad, confirmed) ||
+    if (!controller.observeFailure(bad) || controller.observeFailure(bad) ||
         !controller.needsSafetyFallback(550000, OperatingProfile::Performance)) return false;
     auto proposal = choose(550000, OperatingProfile::Performance, OperatingProfile::Economy);
     if (!controller.consider(proposal, 550000, allProfileActions, false, true) ||
         controller.decision().requested != defaultProfile || !controller.decision().safetyFallback ||
         !controller.validatePending(550010, ContextKey{}, defaultProfile, allProfileActions)) return false;
     controller.transitionApplied(550010, defaultProfile, 550010);
-    if (!controller.observeFailure(failure(2, 620000, OperatingProfile::Performance), confirmed) ||
+    if (!controller.observeFailure(failure(2, 620000, OperatingProfile::Performance)) ||
         !(controller.restrictedProfiles(800000) & profileAction(OperatingProfile::Performance)) ||
         controller.restrictedProfiles(1220000)) return false;
-    if (!controller.observeFailure(failure(3, 650000, defaultProfile), confirmed)) return false;
+    if (!controller.observeFailure(failure(3, 650000, defaultProfile))) return false;
     proposal = choose(650000, OperatingProfile::Performance, OperatingProfile::Economy);
     return controller.consider(proposal, 650000, allProfileActions, false, true) &&
         controller.decision().outcome == AutoOutcome::ManualControl &&
@@ -221,10 +238,12 @@ TEST_FUNCTION PerformanceEvaluation actualEvaluation(uint32_t id, uint32_t start
     result.context.activity = context.radioActivity;
     result.context.batteryPercent = context.batteryPercent;
     result.context.gpsFixFraction = context.gpsFixFraction;
+    evaluatedIn(result.context, context);
     result.raw.gpsLiveMs = 60000;
     result.raw.gpsSentences = 60;
     result.confidence = .70f;
     result.rewardVersion = RewardConfig{}.version;
+    fixedRewardComposition(result, reward);
     result.reliability = ReliabilityConstraint::Passed;
     result.fullWindow = result.comparable = result.sufficientEvidence = result.suitableForLearning = true;
     return result;
@@ -235,9 +254,9 @@ TEST_FUNCTION bool learnThreeEnvironments() {
     learning.toggle();
     learning.toggle();
     learning.toggle();
-    const auto cold = learning.engine().classify(contextFor(0));
+    const auto cold = testContext(contextFor(0));
     const auto first = learning.recommendForDecision(cold, profileAction(OperatingProfile::Economy));
-    if (first.reason != RecommendationReason::Exploration || first.profile != OperatingProfile::Economy ||
+    if (!first.isFallback() || first.profile != OperatingProfile::Count ||
         learning.totals().accepted()) return false;
 
     OperatingProfiles profiles;
@@ -247,13 +266,12 @@ TEST_FUNCTION bool learnThreeEnvironments() {
     for (uint8_t scene = 0; scene < profileCount; ++scene) {
         const uint32_t start = 120000 + uint32_t(scene) * 18000000;
         const auto context = contextFor(scene);
-        const auto key = learning.engine().classify(context);
-        learning.beginSession(start, key);
+        const auto key = testContext(context);
+        learning.beginSession(start, key, profiles.current());
         controller.beginSession(start, start - profiles.usage(start).activeMs);
         uint32_t lastStepAt = 0;
         for (uint32_t index = 0; index < 260; ++index) {
             const uint32_t now = start + index * 60000;
-            if (index) learning.openWindow(now, key);
             const auto proposal = makeProfileRecommendation(now, now, key, profiles.current(), learning);
             if (!controller.consider(proposal, now, allProfileActions, false)) return false;
             if (controller.pending()) {
@@ -266,8 +284,8 @@ TEST_FUNCTION bool learnThreeEnvironments() {
                 lastStepAt = now;
             }
             const auto actual = profiles.current();
+            learning.openWindow(now, key, actual);
             const float reward = profileIndex(actual) == scene ? .9f : .4f;
-            for (int i = 0; i < 5; ++i) learning.observeContext(key);
             auto evaluation = actualEvaluation(index + 1, now, actual, context, reward);
             if (!learning.process(evaluation) || learning.event().decision != LearningDecision::Accepted ||
                 learning.process(evaluation) || !controller.linkEvaluation(now, index + 1)) return false;
@@ -284,12 +302,13 @@ TEST_FUNCTION bool learnThreeEnvironments() {
 }
 }
 
-static_assert(sizeof(waddleBrain::AutonomousController) < 256, "Controller state stays bounded");
+static_assert(sizeof(waddleBrain::AutonomousController) < 512, "Controller state stays bounded");
 
 #define AUTO_TESTS(check) \
     check(safeTransitionAndDwell) \
     check(improvementValidityAndProfileMasks) \
     check(rejectedDelayedAndManualPending) \
+    check(improvementUsesAdaptiveUtility) \
     check(quarantineAndSafetyFallback) \
     check(overridesAndFaults) \
     check(cancelAtModeAndWaddleBoundaries) \

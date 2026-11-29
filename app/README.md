@@ -1,5 +1,7 @@
-﻿# WarWaddler for Windows x64
+# WarWaddler for Windows x64
 
-Open WarWaddler.exe here. Keep the firmware and tools folders beside it so the built-in flasher can find them.
+Run `WarWaddler.exe` from this folder. Keep `firmware` and `tools` beside the executable for the built-in flasher.
 
-This is the portable WarWaddler 1.1.2 build. Use **Flash firmware** to install duck naming and the driving animation on the Cardputer ADV. Recordings and learned brains are stored under %LOCALAPPDATA%\WarWaddler on the PC running the app. See the repository README for Windows requirements, the installer, and the source build process.
+Use **Import from Cardputer** to transfer your survey recordings by USB or **Open recording** to load an existing CSV. The app stores your library and settings in your Windows profile under `%LOCALAPPDATA%\WarWaddler`.
+
+See the [project README](../README.md) for setup, release downloads, and the source build process.

@@ -69,6 +69,17 @@ namespace SignalRoute
                 .Select(group => new ProfileResult(group.Key.RewardGroup, group.Key.Category, group.Key.Profile, group.ToArray()));
         }
 
+        public IEnumerable<OperationalSummary> OperationalResults()
+        {
+            var outcomes = Learning.Select(row => new { Row = row, Evaluation = row.Session.EvaluationLink(row) })
+                .Where(link => link.Evaluation != null).ToLookup(link => link.Evaluation, link => link.Row);
+            return Evaluations.Where(row => row.Profile != null)
+                .GroupBy(row => new { row.Profile, Cohort = row.RewardSchema == BrainSnapshot.LegacyRewardVersion ?
+                    row.RewardGroup ?? row.OutcomeCohort : row.OutcomeCohort }).OrderBy(group => group.Key.Profile)
+                .ThenBy(group => group.Key.Cohort)
+                .Select(group => new OperationalSummary(group.Key.Profile, group.Key.Cohort, group.ToArray(), outcomes));
+        }
+
         public IEnumerable<DecisionRecord> DecisionRecords()
         {
             var selected = new HashSet<DiagnosticRow>(Decisions);
@@ -106,8 +117,19 @@ namespace SignalRoute
 
         public static bool Accepted(DiagnosticRow row)
         {
-            return row.UInt("reward_version") == BrainSnapshot.RewardVersion &&
-                (row.Field("outcome") == "accepted" || row.Field("outcome") == "negative");
+            if (!row.CompatibleContract) return false;
+            bool negative = row.Field("outcome") == "negative";
+            if (!negative && row.Field("outcome") != "accepted") return false;
+            if (row.RewardSchema == BrainSnapshot.LegacyRewardVersion) return row.OutcomeVersion == 1;
+            if (row.RewardSchema != BrainSnapshot.RewardVersion) return false;
+            var evaluation = row.Session.EvaluationLink(row);
+            if (evaluation == null || row.Score("reward") != evaluation.Score("reward") ||
+                row.OwnContext.Index < 0 || row.OwnContext.Index != evaluation.OwnContext.Index) return false;
+            if (negative && row.OutcomeVersion == BrainSnapshot.AlgorithmVersion)
+                return evaluation.TerminalEligible && row.Field("evaluation_outcome") == "terminal_failure" &&
+                    row.Attribution == "confirmed_profile" && row.Score("reward") == 0;
+            return evaluation.Eligible && (negative ? evaluation.ReliabilityFailure && row.Score("reward") == 0 :
+                evaluation.Field("reliability_constraint") == "PASS" && evaluation.Flag("suitable_for_learning"));
         }
 
         public static string Elapsed(uint ms)
@@ -117,6 +139,83 @@ namespace SignalRoute
         }
         public static string Format(double? value, string pattern = "0.000") { return value.HasValue ? value.Value.ToString(pattern) : "Unavailable"; }
         public static string OrUnavailable(string value) { return value ?? "Unavailable"; }
+    }
+
+    internal sealed class OperationalSummary
+    {
+        public readonly string Profile, Cohort;
+        public readonly int Attempts, Completed, Positive, Negative, Rejected, Passing, Uncertain, External, Environmental,
+            UserStops, Insufficient, Confirmed, Safety, Incomplete, Incompatible, OtherRejected;
+        public readonly double? CompleteMean, AcceptedMean, AcceptedOutcomeMean;
+        public double CompletionRate { get { return Completed / (double)Attempts; } }
+        public double AcceptanceRate { get { return (Positive + Negative) / (double)Attempts; } }
+        public double OutsideLearning { get { return (Attempts - Positive - Negative) / (double)Attempts; } }
+        public double? RejectionRate
+        {
+            get
+            {
+                int logged = Positive + Negative + Rejected;
+                return logged == 0 ? (double?)null : Rejected / (double)logged;
+            }
+        }
+
+        public OperationalSummary(string profile, string cohort, DiagnosticRow[] evaluations,
+                                  ILookup<DiagnosticRow, DiagnosticRow> learning)
+        {
+            Profile = profile;
+            Cohort = cohort;
+            Attempts = evaluations.Length;
+            var completeRewards = new List<double>();
+            var rewards = new List<double>();
+            foreach (var evaluation in evaluations)
+            {
+                if (evaluation.Flag("full_window"))
+                {
+                    ++Completed;
+                    var measured = evaluation.Score("reward");
+                    if (!evaluation.ConflictingEvaluation && evaluation.RewardGroup != null && measured.HasValue)
+                        completeRewards.Add(measured.Value);
+                }
+                if (evaluation.Flag("full_window") && evaluation.Field("reliability_constraint") == "PASS") ++Passing;
+                if (evaluation.SafetyIntervention) ++Safety;
+                switch (evaluation.Attribution)
+                {
+                    case "confirmed_profile": ++Confirmed; break;
+                    case "suspected_profile":
+                    case "unknown": ++Uncertain; break;
+                    case "external": ++External; break;
+                    case "environmental": ++Environmental; break;
+                }
+                if (evaluation.Attribution == "user" || (evaluation.OutcomeVersion == 1 && evaluation.Field("end_reason") == "session_end"))
+                    ++UserStops;
+                if (evaluation.Attribution == "insufficient" || evaluation.Field("evaluation_rejection") == "insufficient_records" ||
+                    evaluation.Field("evaluation_rejection") == "missing_measurements" ||
+                    evaluation.Field("evaluation_rejection") == "unstable_context") ++Insufficient;
+                var experience = learning[evaluation].FirstOrDefault(IntelligenceView.Accepted);
+                if (experience != null)
+                {
+                    if (experience.Field("outcome") == "negative") ++Negative;
+                    else
+                    {
+                        ++Positive;
+                        if (experience.Score("reward").HasValue) rewards.Add(experience.Score("reward").Value);
+                    }
+                }
+                var rejection = experience == null ? learning[evaluation].FirstOrDefault(row => row.Field("outcome") == "rejected") : null;
+                if (rejection != null) ++Rejected;
+                string reason = rejection == null ? evaluation.Field("learning_intake") ?? "" : rejection.Field("reason") ?? "";
+                bool incompatible = !evaluation.CompatibleContract || reason.StartsWith("incompatible_", StringComparison.Ordinal);
+                bool incomplete = reason == "incomplete" || (!evaluation.Flag("full_window") &&
+                    evaluation.Field("evaluation_outcome") != "terminal_failure");
+                if (incompatible) ++Incompatible;
+                else if (incomplete) ++Incomplete;
+                else if (rejection != null && evaluation.Attribution != "external" &&
+                    evaluation.Attribution != "unknown" && evaluation.Attribution != "suspected_profile") ++OtherRejected;
+            }
+            CompleteMean = completeRewards.Count > 0 ? (double?)completeRewards.Average() : null;
+            AcceptedMean = rewards.Count > 0 ? (double?)rewards.Average() : null;
+            AcceptedOutcomeMean = rewards.Count + Negative > 0 ? (double?)(rewards.Sum() / (rewards.Count + Negative)) : null;
+        }
     }
 
     internal sealed class ProfileResult
@@ -156,7 +255,7 @@ namespace SignalRoute
         public bool Matched { get { return Events.Any(row => row.Flag("matched_at_decision")) ||
             (Recommendation != null && Recommendation.Field("previous_profile") == Recommendation.Field("recommended_profile")); } }
         public bool Followed { get { return Events.Any(row => row.Flag("followed_manually")); } }
-        public bool ReliabilityFailure { get { return Events.Any(row => row.Event == "recording_fault" ||
+        public bool ReliabilityFailure { get { return Events.Any(row => row.Event == "recording_fault" || row.Event == "profile_deadline" ||
             (row.Session.EvaluationLink(row) != null && row.Session.EvaluationLink(row).ReliabilityFailure)); } }
 
         public bool Matches(string selection)

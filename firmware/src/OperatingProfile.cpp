@@ -44,9 +44,14 @@ bool OperatingProfiles::request(OperatingProfile profile) {
     return accepted;
 }
 
-void OperatingProfiles::requestNext() {
-    const auto next = (profileIndex(pending) + 1) % profileCount;
-    request(static_cast<OperatingProfile>(next));
+void OperatingProfiles::requestNext(uint8_t allowed) {
+    for (uint8_t step = 1; step <= profileCount; ++step) {
+        const auto next = (profileIndex(pending) + step) % profileCount;
+        if ((allowed & (1u << next)) && valid(static_cast<OperatingProfile>(next))) {
+            request(static_cast<OperatingProfile>(next));
+            return;
+        }
+    }
 }
 
 void OperatingProfiles::accountTo(uint32_t now) {

@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include "ChargeMonitor.h"
 #include "Movement.h"
+#include "WaddleLife.h"
 
 class RouteTrack;
 class OperatingProfiles;
@@ -11,6 +12,7 @@ namespace waddleBrain { class LiveLearning; class ShadowAdvisor; class Autonomou
 struct TelemetrySnapshot;
 constexpr int brainManagementPage = 12;
 constexpr int brainPageCount = brainManagementPage + 1;
+constexpr int duckProfilePages = 6;
 
 struct Dashboard {
     uint32_t now;
@@ -31,6 +33,8 @@ struct Dashboard {
     const char* status;
     const char* duckName;
     MovementMode movement;
+    waddleLife::Mood mood;
+    uint8_t cosmeticOptions;
 };
 
 void beginDashboard();
@@ -39,6 +43,9 @@ void setDashboardTheme(uint8_t theme);
 void drawDashboard(const Dashboard& state);
 void drawSettings(int selected, int batteryPercent, bool recording, const char* message, const char* duckName);
 void drawDuckName(const char* draft, const char* message);
+void drawDuckProfile(const waddleLife::History& history, waddleLife::Age age, waddleLife::Age away, waddleLife::Mood mood,
+                     unsigned energy, int32_t food, int battery, const char* name, const char* preference,
+                     int page, int selection, bool confirm, const char* message);
 void drawCharging(const ChargeStatus& battery, uint32_t now);
 void drawRouteMap(const RouteTrack& route, bool recording, uint32_t elapsedSeconds, int speedTenths);
 void drawBrain(const TelemetrySnapshot& state, uint8_t page, int32_t food,

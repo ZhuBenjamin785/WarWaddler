@@ -286,7 +286,7 @@ namespace SignalRoute
             foreach (var kind in new[] { IntelligenceKind.T, IntelligenceKind.E, IntelligenceKind.L, IntelligenceKind.S, IntelligenceKind.A })
                 IntelligenceWidgets.Metric(counts, KindName(kind), data.Sessions.Sum(session => (long)session.Rows(kind).Count()).ToString("N0"));
             IntelligenceWidgets.Metric(counts, "Brain snapshots", data.Brains.Count.ToString("N0"));
-            IntelligenceWidgets.Metric(counts, "Compatible snapshots", data.Brains.Count(item => item.Snapshot.Valid).ToString("N0"));
+            IntelligenceWidgets.Metric(counts, "Compatible snapshots", data.Brains.Count(item => item.Snapshot.CanRestore).ToString("N0"));
             if (data.Warnings.Count != 0 || data.ImportWarnings.Count != 0)
             {
                 IntelligenceWidgets.Heading(panel, "Import warnings");
