@@ -204,6 +204,7 @@ namespace SignalRoute
             nav.Children.Add(ActionButton("+", () => map.ZoomBy(0.5), false, "Zoom in"));
             nav.Children.Add(ActionButton("World", map.ShowWorld));
             nav.Children.Add(ActionButton("Fit route", map.Fit));
+            nav.Children.Add(ActionButton("Atlas", OpenAtlas));
             toolbar.Children.Add(Label("Survey map", 17, MainText, true));
 
             var summaryBox = new Expander { Header = "Waddle summary", IsExpanded = true, Foreground = MainText,
@@ -378,14 +379,24 @@ namespace SignalRoute
             if (dialog.ShowDialog() == true) await OpenRecordingFile(dialog.SelectedPath);
         }
 
-        private async Task OpenRecordingFile(string path)
+        private string atlasCandidate;
+
+        private async void OpenAtlas()
+        {
+            var dialog = new AtlasWindow(atlasCandidate) { Owner = this, Icon = Icon };
+            if (dialog.ShowDialog() == true)
+                await OpenRecordingFile(dialog.SelectedPath, dialog.SelectedOriginal.Name);
+        }
+
+        private async Task OpenRecordingFile(string path, string archivedName = null)
         {
             SetRecordingBusy(true);
             fileStatus.Text = "Opening " + Path.GetFileName(path) + "…";
             try
             {
                 var data = await Task.Run(() => Survey.LoadFile(path));
-                await DisplayRecording(data, Path.GetFileName(path), true);
+                if (archivedName == null) atlasCandidate = path;
+                await DisplayRecording(data, archivedName ?? Path.GetFileName(path), true);
             }
             catch (Exception ex)
             {

@@ -4,15 +4,19 @@ WarWaddler pairs a passive Wi-Fi and Bluetooth LE survey logger for the **M5Stac
 
 ## Download
 
-[Download WarWaddler 1.2.8](https://github.com/ZhuBenjamin785/WarWaddler/releases/tag/v1.2.8)
+[Download WarWaddler 1.2.9](https://github.com/ZhuBenjamin785/WarWaddler/releases/tag/v1.2.9)
 
 | Option | How to run |
 | --- | --- |
-| Windows installer | Run `WarWaddler-1.2.8-Setup.exe` for a per-user installation. |
+| Windows installer | Run `WarWaddler-1.2.9-Setup.exe` for a per-user installation. |
 | Portable ZIP | Extract the whole archive, then run `WarWaddler.exe`. |
 | Git checkout | Run [`app/WarWaddler.exe`](https://github.com/ZhuBenjamin785/WarWaddler/tree/main/app) from the cloned folder with its bundled `firmware` and `tools` directories. |
 
 The Windows app supports Windows 11 and Windows 10 22H2 on x64. The installer, portable ZIP, and cloned app run independently of VS Code and PlatformIO. Each includes the Cardputer firmware and flashing utility.
+
+## Atlas
+
+Atlas combines your saved outings into a local survey map. Toggle the basemap, choose a map layer, and inspect an individual outing. [Atlas guide](docs/atlas.md)
 
 ## WaddleBrain
 

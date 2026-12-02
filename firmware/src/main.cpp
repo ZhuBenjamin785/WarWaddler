@@ -5,6 +5,7 @@
 #include <esp_system.h>
 #include <mbedtls/md.h>
 #include <stdio.h>
+#include <time.h>
 #include <unistd.h>
 #include "AutonomousController.h"
 #include "BleSurvey.h"
@@ -114,6 +115,7 @@ uint32_t lastChargeRead = 0;
 bool receivedNmea = false;
 bool hadGpsFix = false;
 uint32_t sessionStart = 0;
+bool atlasUtcSaved = false;
 uint32_t finishedElapsedMs = 0;
 uint32_t lastRouteFlush = 0;
 uint32_t displayedRouteRevision = 0;
@@ -814,6 +816,7 @@ void startSession() {
     memcpy(logPath, path, strlen(path) + 1);
     esp_fill_random(sessionKey, sizeof(sessionKey));
     sessionStart = millis();
+    atlasUtcSaved = false;
     telemetry.beginSession(sessionStart);
     perception.beginSession();
     profiles.beginSession(sessionStart);
@@ -950,6 +953,29 @@ bool preparePrefix(uint32_t now) {
     return length > 0 && static_cast<size_t>(length) < sizeof(scanPrefix);
 }
 
+bool logAtlasExposure(uint32_t now, const char* radio, unsigned detections) {
+    // Scan procedure is fixed per radio in v1. Only count complete, geolocated scans.
+    if (!scanStartHasFix || !hasFix() || !route.locationAvailable()) return true;
+    if (!preparePrefix(now)) return false;
+    char row[96];
+    const int length = snprintf(row, sizeof(row), "# atlas_scan_v1=%s%s,%u\n", scanPrefix, radio, detections);
+    return writeObservation(row, length, sizeof(row));
+}
+
+bool logAtlasUtc(uint32_t now) {
+    if (atlasUtcSaved || !surveyClock::utcFresh()) return true;
+    const uint32_t utc = surveyClock::utcSeconds(), elapsed = (now - sessionStart) / 1000;
+    if (utc <= elapsed) return true;
+    const time_t start = static_cast<time_t>(utc - elapsed);
+    tm date{};
+    if (!gmtime_r(&start, &date)) return true;
+    char row[50];
+    const size_t length = strftime(row, sizeof(row), "# session_start_utc=%Y-%m-%dT%H:%M:%SZ\n", &date);
+    if (!writeObservation(row, length, sizeof(row))) return false;
+    atlasUtcSaved = true;
+    return true;
+}
+
 void noteDropped(uint32_t now, uint32_t count, waddleBrain::FailureType source) {
     if (!count) return;
     telemetry.noteDropped(now, count);
@@ -1029,6 +1055,10 @@ void logWifi(int count, uint32_t now) {
     telemetry.observeRadioScan(now, RadioSource::Wifi, stats);
     perception.observeScan(RadioSource::Wifi, stats.observations, now - scanStart, count > maxIndexedResults);
     performance.observeResultWork(micros() - workStart);
+    if (count <= maxIndexedResults && !logAtlasExposure(now, "wifi", stats.observations)) {
+        storageError();
+        return;
+    }
     saveDetections(logged, unique, wifiTotal, now);
 }
 
@@ -1068,6 +1098,10 @@ void logBluetooth(uint32_t now) {
     telemetry.observeRadioScan(now, RadioSource::Ble, stats);
     perception.observeScan(RadioSource::Ble, stats.observations, now - scanStart, bleSurvey::overflowCount() != 0);
     performance.observeResultWork(micros() - workStart);
+    if (bleSurvey::overflowCount() == 0 && !logAtlasExposure(now, "ble", stats.observations)) {
+        storageError();
+        return;
+    }
     saveDetections(logged, unique, bluetoothTotal, now);
 }
 
@@ -1697,6 +1731,7 @@ void loop() {
                 }
             }
         }
+        if (recording && !logAtlasUtc(millis())) storageError();
         logRoutePoint(millis());
         const bool radiosUnavailable = recording && !radioReady && bleSurvey::state() == bleSurvey::State::Unavailable;
         if (radiosUnavailable && (!reportedRadiosUnavailable || autonomous.running())) {

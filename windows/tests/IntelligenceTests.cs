@@ -223,16 +223,25 @@ namespace SignalRoute
             IntegrityChecks(correct.Snapshot);
             EvidenceChecks();
             AdaptiveChecks();
-            Survey demo;
-            using (var source = new StringReader(Survey.LegacyHeader + "\n" +
-                "100,12.3,45.6,1111111111111111,1,-55\n" +
-                "300,,,2222222222222222,6,-67\n" +
-                "500,12.301,45.601,1111111111111111,1,-52\n"))
-                demo = Survey.Load(source);
+            var demo = Survey.LoadFile(Path.Combine(repo, "windows", "demo.csv"));
             Check(demo.Networks.Count > 0 && demo.WithGpsInterpolation(15000).Networks.Count == demo.Networks.Count,
                 "legacy map and GPS filtering entry points");
+            var longRecording = new System.Text.StringBuilder();
+            longRecording.AppendLine(Survey.Header);
+            for (int i = 0; i < 10000; ++i)
+            {
+                if (i == 1024) longRecording.AppendLine("# signal_index=limited");
+                longRecording.Append(i * 20).Append(",12.3,45.6,").Append(i.ToString("x16"))
+                    .AppendLine(i % 2 == 0 ? ",6,-55,wifi" : ",,-62,ble");
+            }
+            longRecording.AppendLine("200020,12.3,45.6,0000000000001000,6,-58,wifi");
+            longRecording.AppendLine("200040,12.3,45.6,0000000000001000,,-62,ble");
+            using (var reader = new StringReader(longRecording.ToString()))
+                Check(Survey.Load(reader).Networks.Count == 10001,
+                    "long recording keeps new signals after the index marker and deduplicates repeats by radio");
             UserDataMigration();
             DuckProfiles();
+            CardputerImportTests.Run(sandbox, Check);
             VisualSmoke(library, imported, view);
             Console.WriteLine("Passed {0} Windows regression checks.", passed);
         }

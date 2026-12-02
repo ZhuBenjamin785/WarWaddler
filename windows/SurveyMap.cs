@@ -33,6 +33,7 @@ namespace SignalRoute
         public event Action<Sample> SamplePicked;
         public event Action<IntelligencePin> IntelligencePicked;
         public event Action<string> TileStatus;
+        internal event Action AtlasViewportChanged;
 
         public SurveyMap() : this(new StreetTiles()) { }
 
@@ -95,6 +96,7 @@ namespace SignalRoute
         private void RefreshView()
         {
             heatmap = null;
+            if (AtlasViewportChanged != null) AtlasViewportChanged();
             InvalidateVisual();
         }
 
@@ -128,6 +130,47 @@ namespace SignalRoute
             centerY = (minY + maxY) / 2;
             double worldScale = Math.Min((ActualWidth - 110) / Math.Max(1e-9, maxX - minX),
                                          (ActualHeight - 120) / Math.Max(1e-9, maxY - minY));
+            zoom = Clamp(Math.Log(worldScale / 256, 2), 0, MaxTileZoom - 0.25);
+            RefreshView();
+        }
+
+        internal AtlasViewport CaptureAtlasView()
+        {
+            return new AtlasViewport(centerX, centerY, Scale, ActualWidth, ActualHeight);
+        }
+
+        internal AtlasCell AtlasCellAt(Point point, int level)
+        {
+            return AtlasGeography.CellAt(centerX + (point.X - ActualWidth / 2) / Scale,
+                centerY + (point.Y - ActualHeight / 2) / Scale, level);
+        }
+
+        internal IEnumerable<Rect> AtlasRectangles(AtlasCell cell, int level)
+        {
+            var northWest = AtlasGeography.Corner(cell.X, cell.Y, level);
+            var southEast = AtlasGeography.Corner(cell.X + 1, cell.Y + 1, level);
+            Point a = World(northWest.Latitude, northWest.Longitude);
+            Point b = World(southEast.Latitude, southEast.Longitude);
+            double scale = Scale, width = (b.X - a.X) * scale;
+            double x = ActualWidth / 2 + WrappedDelta(a.X - centerX) * scale;
+            double y = ActualHeight / 2 + (a.Y - centerY) * scale;
+            double height = (b.Y - a.Y) * scale;
+            if (y >= ActualHeight || y + height <= 0) yield break;
+            double first = x - Math.Ceiling((x + width) / scale) * scale;
+            for (double left = first; left < ActualWidth; left += scale)
+                if (left + width > 0) yield return new Rect(left, y, width, height);
+        }
+
+        internal void FitAtlas(AtlasExtent bounds)
+        {
+            if (ActualWidth < 130 || ActualHeight < 130) return;
+            Point a = World(bounds.NorthWest.Latitude, bounds.NorthWest.Longitude);
+            Point b = World(bounds.SouthEast.Latitude, bounds.SouthEast.Longitude);
+            centerX = (a.X + b.X) / 2;
+            centerX -= Math.Floor(centerX);
+            centerY = (a.Y + b.Y) / 2;
+            double worldScale = Math.Min((ActualWidth - 90) / Math.Max(1e-9, b.X - a.X),
+                (ActualHeight - 90) / Math.Max(1e-9, b.Y - a.Y));
             zoom = Clamp(Math.Log(worldScale / 256, 2), 0, MaxTileZoom - 0.25);
             RefreshView();
         }

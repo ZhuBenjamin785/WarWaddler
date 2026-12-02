@@ -49,6 +49,7 @@ namespace SignalRoute
         public const uint DefaultInterpolationSeconds = 15;
         public const uint MaximumRouteGapMs = 20000;
         private const uint MaximumFixAgeMs = 5000;
+        internal const string AtlasScanTag = "# atlas_scan_v1=";
         private const string RouteTag = "# route_track=1";
         private const string RouteBreakTag = "# route_break_ms=";
         private const string RouteDistanceTag = "# route_distance_mm=";
@@ -184,6 +185,7 @@ namespace SignalRoute
                     else ++survey.IgnoredRows;
                     continue;
                 }
+                if (line.StartsWith(AtlasScanTag, StringComparison.Ordinal)) continue;
                 if (line == RouteTag) { survey.hasDeviceTrack = true; continue; }
                 if (line.StartsWith(RouteBreakTag, StringComparison.Ordinal))
                 {
