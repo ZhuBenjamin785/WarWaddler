@@ -20,6 +20,7 @@
 #include "ShadowAdvisor.h"
 #include "SurveyClock.h"
 #include "SignalHistory.h"
+#include "SignalOverflow.h"
 #include "UsbRecordings.h"
 #include "WaddleLifeStore.h"
 #include "WaddleMood.h"
@@ -49,6 +50,42 @@ enum Key : uint32_t {
     RestoreBrainKey = 1 << 15, ResetBrainKey = 1 << 16
 };
 
+void drainGpsInput();
+
+class SignalIndexFile : public SignalOverflow::Device {
+public:
+    bool read(uint16_t block, void* data) override { return access(block, data, nullptr); }
+    bool write(uint16_t block, const void* data) override { return access(block, nullptr, data); }
+
+    static void discardStale() { remove(path()); }
+
+    void close() {
+        if (!file) return;
+        fclose(file);
+        file = nullptr;
+        discardStale();
+    }
+
+private:
+    FILE* file = nullptr;
+    static const char* path() { return "/sd/WWIDX.TMP"; }
+
+    bool access(uint16_t block, void* output, const void* input) {
+        if (!file) {
+            file = fopen(path(), "w+b");
+            if (!file) return false;
+            if (setvbuf(file, nullptr, _IONBF, 0) != 0) return false;
+        }
+        const long offset = long(block - 1u) * SignalOverflow::blockBytes;
+        // VFS may return short reads/writes. Never interpret them as a missing identifier.
+        bool ok = fseek(file, offset, SEEK_SET) == 0;
+        if (ok) ok = output ? fread(output, SignalOverflow::blockBytes, 1, file) == 1 :
+                             fwrite(input, SignalOverflow::blockBytes, 1, file) == 1;
+        if (Serial1.available()) drainGpsInput();
+        return ok;
+    }
+};
+
 TinyGPSPlus gps;
 NmeaSurveyFields nmeaFields;
 Measurement<uint32_t> gpsSatellites;
@@ -74,7 +111,9 @@ bool resetLifePending = false;
 waddleBrain::BrainCommand brainCommand = waddleBrain::BrainCommand::None;
 bool saveBrainAfterWaddle = false;
 waddleBrain::ContextSnapshot shadowStartSnapshot, pendingActionSnapshot;
-uint32_t lastContextBatteryRead = 0, lastGpsService = 0;
+uint32_t lastContextBatteryRead = 0;
+uint32_t gpsPassCount = 0, gpsFailCount = 0;
+devicePower::GpsService gpsService;
 bool shadowWindowPending = false;
 OperatingProfiles profiles;
 bool profileSaved = true, applyingProfile = false;
@@ -82,6 +121,11 @@ bool reportedRadiosUnavailable = false;
 auto& movement = telemetry.movement();
 RouteTrack route;
 SignalHistory signals;
+SignalIndexFile indexFile;
+SignalOverflow extendedIndex(indexFile);
+devicePower::Controller power;
+bool companionRadiosOff = false;
+uint8_t idleBrightness = 0;
 FILE* logFile = nullptr;
 FILE* telemetryFile = nullptr;
 FILE* evaluationFile = nullptr;
@@ -131,7 +175,7 @@ uint32_t lastDraw = 0;
 uint32_t lastBatteryRead = 0;
 uint32_t lastImuSample = 0;
 uint32_t lastTelemetryUpdate = 0, lastTelemetryWrite = 0;
-int batteryPercent = -1;
+int batteryPercent = -1, batteryMillivolts = -1;
 uint32_t lastNmea = 0;
 uint32_t bluetoothStart = 0;
 uint32_t wifiTotal = 0;
@@ -150,7 +194,7 @@ SignalHistory::Place roundPlace;
 double longitudeScale = 1;
 
 bool hasFix() {
-    return gps.location.isValid() && gps.location.age() <= fixMaxAgeMs;
+    return gpsService.trusted() && gps.location.isValid() && gps.location.age() <= fixMaxAgeMs;
 }
 
 waddleBrain::ContextKey currentLearningContext(uint32_t now) {
@@ -467,11 +511,11 @@ void serviceTelemetry(uint32_t now, OperatingProfile previous = OperatingProfile
     const bool profileChanged = previous != OperatingProfile::Count;
     // Read metadata without consuming the location update used by route logging.
     const uint32_t age = gps.location.age();
-    const auto gpsStatus = age <= fixMaxAgeMs ? GpsStatus::Fixed : hadGpsFix ? GpsStatus::Lost
+    const auto gpsStatus = hasFix() ? GpsStatus::Fixed : hadGpsFix ? GpsStatus::Lost
         : receivedNmea && now - lastNmea <= fixMaxAgeMs ? GpsStatus::Searching : GpsStatus::NoData;
     telemetry.observeGps(now, gpsStatus, age);
 
-    if (now - lastImuSample >= imuSampleMs) {
+    if ((!power.companion(recording, false) || power.screenAwake()) && now - lastImuSample >= imuSampleMs) {
         lastImuSample = now;
         if (M5.Imu.isEnabled() && (M5.Imu.update() & m5::IMU_Class::sensor_mask_accel)) {
             const auto& data = M5.Imu.getImuData();
@@ -481,7 +525,7 @@ void serviceTelemetry(uint32_t now, OperatingProfile previous = OperatingProfile
     const bool contextBatteryDue = now - lastContextBatteryRead >= waddleBrain::contextBatterySampleMs;
     if (profileChanged || contextBatteryDue || now - lastBatteryRead >= 5000) {
         batteryPercent = M5Cardputer.Power.getBatteryLevel();
-        const int millivolts = M5Cardputer.Power.getBatteryVoltage();
+        const int millivolts = batteryMillivolts = M5Cardputer.Power.getBatteryVoltage();
         telemetry.observeBattery(now, batteryPercent, millivolts);
         if (profileChanged || now - lastBatteryRead >= 5000) {
             performance.observeBattery(batteryPercent, millivolts);
@@ -657,6 +701,8 @@ void finishSession(const char* message, bool saveDistance = true, bool userReque
     evaluationCycleRunning = false;
     surveyClock::checkpoint();
     signals.clear();
+    extendedIndex.clear();
+    indexFile.close();
     status = message;
 }
 
@@ -669,7 +715,10 @@ void storageError() {
 }
 
 bool mountCard() {
-    if (!sdMounted) sdMounted = SD.begin(sdCs, SPI, 4000000, sdMountPoint, 7);
+    if (!sdMounted) {
+        sdMounted = SD.begin(sdCs, SPI, 4000000, sdMountPoint, 8);
+        if (sdMounted) SignalIndexFile::discardStale();
+    }
     return sdMounted;
 }
 
@@ -760,11 +809,30 @@ void serviceDuck(uint32_t now) {
     saveLife(duckLife, snapshot);
 }
 
+void enableSurveyRadios() {
+    radioReady = passiveWifi::begin();
+    bleSurvey::begin();
+    companionRadiosOff = false;
+}
+
+void serviceCompanionRadios() {
+    if (screen == Screen::Charging || recording || scanStage != ScanStage::Idle) return;
+    if (power.companion(false, false)) {
+        if (!companionRadiosOff) {
+            passiveWifi::end();
+            bleSurvey::end();
+            radioReady = false;
+            companionRadiosOff = true;
+        }
+    } else if (companionRadiosOff) enableSurveyRadios();
+}
+
 void startSession() {
     if (autonomous.restrictedProfiles(millis()) & waddleBrain::profileAction(profiles.current())) {
         status = "Profile cooling down";
         return;
     }
+    if (companionRadiosOff) enableSurveyRadios();
     if (!radioReady && bleSurvey::state() == bleSurvey::State::Unavailable) {
         status = "Radios unavailable";
         return;
@@ -1041,7 +1109,11 @@ void logWifi(int count, uint32_t now) {
             return;
         }
         roundSawSignal = true;
-        const auto novelty = signals.observe(key, roundPlace, longitudeScale);
+        const auto novelty = signals.observe(key, roundPlace, longitudeScale, &extendedIndex);
+        if (extendedIndex.statistics().blocks) {
+            logRoutePoint(millis());
+            if (!recording) return;
+        }
         if (novelty == SignalHistory::Duplicate) continue;
         if (!recordIndexQuality(novelty, now) || !writeReading(scanPrefix, id, channelText, rssi, "wifi")) {
             noteDropped(now, 1, waddleBrain::FailureType::None);
@@ -1084,7 +1156,11 @@ void logBluetooth(uint32_t now) {
             return;
         }
         roundSawSignal = true;
-        const auto novelty = signals.observe(key, roundPlace, longitudeScale);
+        const auto novelty = signals.observe(key, roundPlace, longitudeScale, &extendedIndex);
+        if (extendedIndex.statistics().blocks) {
+            logRoutePoint(millis());
+            if (!recording) return;
+        }
         if (novelty == SignalHistory::Duplicate) continue;
         if (!recordIndexQuality(novelty, now) || !writeReading(scanPrefix, id, "", result.rssi, "ble")) {
             noteDropped(now, 1, waddleBrain::FailureType::None);
@@ -1110,7 +1186,7 @@ void finishRound(uint32_t now) {
         telemetry.endScanCycle(now);
         perception.finishRound(now);
         if (evaluationCycleRunning) performance.observeScanCycle(millis() - evaluationCycleStart);
-        if (indexLimited) status = "Count limited. Logging";
+        if (indexLimited) status = "Count limited";
         else if (roundSawSignal && !roundSaved) status = "Signals already seen";
         else if (roundMeasured && !roundSaved && !roundSawSignal) status = "No signals nearby";
     }
@@ -1201,9 +1277,41 @@ void serviceScan(uint32_t now) {
     }
 }
 
+void drainGpsInput() {
+    const bool delayed = gpsService.startPoll(millis(), Serial1.available() > 0, waddleBrain::gpsSerialDelayMs);
+    while (Serial1.available()) {
+        const auto character = static_cast<char>(Serial1.read());
+        nmeaFields.feed(character);
+        if (gps.encode(character)) {
+            receivedNmea = true;
+            lastNmea = millis();
+            if (gps.location.isUpdated()) gpsService.locationReceived(delayed);
+            if (gps.speed.isUpdated()) {
+                const auto mph = gps.speed.mph();
+                if (nmeaFields.speedValid() && gps.speed.age() <= fixMaxAgeMs && hasFix()) {
+                    movement.observeSpeed(lastNmea, mph);
+                }
+            }
+            if (gps.satellites.isUpdated()) {
+                const auto value = gps.satellites.value();
+                gpsSatellites.valid = nmeaFields.satellitesValid() && value <= 99;
+                if (gpsSatellites.valid) gpsSatellites.set(value, lastNmea);
+            }
+            if (gps.hdop.isUpdated()) {
+                const float value = gps.hdop.hdop();
+                gpsHdop.valid = nmeaFields.hdopValid() && value > 0;
+                if (gpsHdop.valid) gpsHdop.set(value, lastNmea);
+            }
+        }
+    }
+    // Discard the update flag from the delayed batch, not the parser or satellite state.
+    if (delayed && gps.location.isUpdated()) (void)gps.location.lat();
+}
+
 void beginGps() {
     Serial1.setRxBufferSize(4096);
     Serial1.begin(gpsBaud, SERIAL_8N1, gpsRx, gpsTx);
+    gpsService.begin(millis());
 }
 
 void startCharging() {
@@ -1220,6 +1328,7 @@ void startCharging() {
     Serial1.end();
     gps = TinyGPSPlus{};
     nmeaFields = NmeaSurveyFields{};
+    gpsPassCount = gpsFailCount = 0;
     gpsSatellites.valid = gpsHdop.valid = false;
     movement.suspendGps(millis());
     receivedNmea = false;
@@ -1234,8 +1343,8 @@ void startCharging() {
 void stopCharging(bool unplugged) {
     M5Cardputer.Display.setBrightness(normalBrightness);
     beginGps();
-    radioReady = passiveWifi::begin();
-    bleSurvey::begin();
+    if (power.companion(false, false)) companionRadiosOff = true;
+    else enableSurveyRadios();
     screen = Screen::Settings;
     settingsMessage = unplugged ? "Power removed" : "";
 }
@@ -1531,6 +1640,20 @@ bool handleKeys(uint32_t pressed) {
             settingsMessage = "";
             screen = Screen::DuckName;
             return true;
+        case deviceSettings::Setting::Power:
+        case deviceSettings::Setting::DisplayTimeout: {
+            if (!(pressed & (Left | Right | Enter))) return false;
+            auto preferences = power.preferences();
+            if (deviceSettings::rows[selectedSetting].setting == deviceSettings::Setting::Power)
+                preferences.mode = preferences.mode == devicePower::Mode::Active ? devicePower::Mode::Idle : devicePower::Mode::Active;
+            else {
+                const int step = pressed & Left ? -1 : 1;
+                preferences.timeout = (preferences.timeout + devicePower::timeoutCount + step) % devicePower::timeoutCount;
+            }
+            power.configure(millis(), preferences);
+            settingsMessage = deviceSettings::savePower(preferences) ? "" : "Power kept for this boot";
+            return true;
+        }
         case deviceSettings::Setting::DuckProfile:
             if (!(pressed & Enter)) return false;
             duckProfilePage = profileSelection = 0;
@@ -1540,6 +1663,23 @@ bool handleKeys(uint32_t pressed) {
             return true;
     }
     return false;
+}
+
+const char* gpsHardwareStatus(uint32_t now) {
+    if (screen == Screen::Charging) return "Paused for charging";
+    if (perception.gpsObservation() == waddleBrain::GpsEvidence::HostDelay) return "UART service delayed";
+    if (!receivedNmea || now - lastNmea > fixMaxAgeMs) return "No receiver data";
+    if (!hasFix()) return hadGpsFix ? "Stale position" : "Acquiring satellites";
+    const bool few = gpsSatellites.valid && now - gpsSatellites.measuredAtMs <= fixMaxAgeMs && gpsSatellites.value < 4;
+    const bool imprecise = gpsHdop.valid && now - gpsHdop.measuredAtMs <= fixMaxAgeMs && gpsHdop.value > 5;
+    return few || imprecise ? "Weak reception" : "Fresh GPS fix";
+}
+
+void noteMapFrame(uint32_t now) {
+    displayedRouteRevision = route.revision();
+    displayedRecording = recording;
+    displayedElapsedSeconds = elapsedSurveySeconds(now);
+    displayedSpeedTenths = speedTenths();
 }
 
 void draw() {
@@ -1552,17 +1692,17 @@ void draw() {
         return;
     }
     if (screen == Screen::Map) {
-        displayedElapsedSeconds = elapsedSurveySeconds(now);
-        displayedRecording = recording;
-        displayedSpeedTenths = speedTenths();
+        noteMapFrame(now);
         drawRouteMap(route, recording, displayedElapsedSeconds, displayedSpeedTenths);
-        displayedRouteRevision = route.revision();
         return;
     }
     if (screen == Screen::Brain) {
         const auto context = recording ? currentLearningContext(now) : waddleBrain::ContextKey{};
         drawBrain(telemetry.snapshot(), brainPage, surveyClock::foodPoints(), profiles, now, profileSaved,
-                  performance, learning, context, shadow, autonomous, brain);
+                  performance, learning, context, shadow, autonomous, brain,
+                  {power.statistics(), power.preferences(), power.screenAwake(), gpsHardwareStatus(now),
+                   batteryPercent, batteryMillivolts, brainPage == brainPowerPage ? M5Cardputer.Power.getVBUSVoltage() : -1,
+                   getCpuFrequencyMhz()});
         return;
     }
     const bool fix = hasFix();
@@ -1581,17 +1721,19 @@ void draw() {
         return;
     }
     if (screen == Screen::Settings) {
-        drawSettings(selectedSetting, batteryPercent, recording, settingsMessage, duckName);
+        drawSettings(selectedSetting, batteryPercent, recording, settingsMessage, duckName, power.preferences());
         return;
     }
     const auto ble = bleSurvey::state();
-    const bool bleReady = ble != bleSurvey::State::Unavailable && ble != bleSurvey::State::Configuring;
+    const bool bleReady = companionRadiosOff || bluetoothTotal != 0 ||
+        (ble != bleSurvey::State::Unavailable && ble != bleSurvey::State::Configuring);
     const int satellites = gpsSatellites.valid && now - gpsSatellites.measuredAtMs <= fixMaxAgeMs
         ? int(gpsSatellites.value) : -1;
     drawDashboard({ now, wifiTotal, bluetoothTotal, scans, batteryPercent, satellites, bleReady, recording, fix, hadGpsFix && !fix,
                     receivedNmea && now - lastNmea <= fixMaxAgeMs, sdMounted, surveyClock::foodPoints(), surveyClock::foodProgress(),
                     logPath[0] ? logPath + 1 : "", usbRecordings::busy() ? "USB import" : status,
-                    duckName, movement.state().mode, duckMood.current(now), options, indexLimited });
+                    duckName, movement.state().mode, duckMood.current(now), options, indexLimited,
+                    power.preferences().mode == devicePower::Mode::Idle });
 }
 void drawScheduledDashboard(uint32_t previousFrameAt) {
     using namespace waddleBrain;
@@ -1629,6 +1771,7 @@ void drawScheduledDashboard(uint32_t previousFrameAt) {
 void setup() {
     auto config = M5.config();
     M5Cardputer.begin(config, true);
+    power.begin(millis(), deviceSettings::loadPower());
     beginDashboard();
     theme = deviceSettings::loadTheme();
     deviceSettings::loadDuckName(duckName);
@@ -1651,13 +1794,13 @@ void setup() {
     lastLifeSave = lifeNow - 10000;
     profiles.restore(deviceSettings::loadProfile(), millis());
     telemetry.setOperatingProfile(profiles.current());
-    radioReady = passiveWifi::begin();
-    bleSurvey::begin();
+    if (power.companion(false, false)) companionRadiosOff = true;
+    else enableSurveyRadios();
     lastBatteryRead = millis() - 5000;
     lastContextBatteryRead = millis() - waddleBrain::contextBatterySampleMs;
-    lastGpsService = millis();
     lastTelemetryUpdate = millis() - profiles.configuration().telemetryUpdateMs;
     serviceTelemetry(millis());
+    power.displayFrame(true);
     draw();
 }
 
@@ -1665,7 +1808,14 @@ void loop() {
     autonomous.expireFailureHistory(millis());
     if (recording) performance.observeLoop(millis(), Serial1.available() > 0);
     M5Cardputer.update();
-    bool redraw = handleKeys(readKeys());
+    const uint32_t pressed = readKeys();
+    const auto input = power.poll(millis(), (keysDown & Any) != 0, screen == Screen::Charging, recording);
+    if (input.sleep) {
+        idleBrightness = M5Cardputer.Display.getBrightness();
+        M5Cardputer.Display.setBrightness(0);
+    }
+    bool redraw = input.forward && handleKeys(pressed);
+    redraw |= input.wake;
     if (screen == Screen::Charging) {
         const uint32_t now = millis();
         if (now - lastChargeRead >= chargeSampleMs) {
@@ -1680,49 +1830,27 @@ void loop() {
         }
     }
     if (screen != Screen::Charging) {
-        const uint32_t gpsPoll = millis();
-        const uint32_t gpsPollGap = gpsPoll - lastGpsService;
-        const bool delayedGps = gpsPollGap > waddleBrain::gpsSerialDelayMs && Serial1.available() > 0;
-        lastGpsService = gpsPoll;
-        const uint32_t checksumsPassed = gps.passedChecksum();
-        const uint32_t checksumsFailed = gps.failedChecksum();
-        while (Serial1.available()) {
-            const auto character = static_cast<char>(Serial1.read());
-            nmeaFields.feed(character);
-            if (gps.encode(character)) {
-                receivedNmea = true;
-                lastNmea = millis();
-                if (gps.speed.isUpdated()) {
-                    const auto mph = gps.speed.mph();
-                    if (nmeaFields.speedValid() && gps.speed.age() <= fixMaxAgeMs && hasFix()) {
-                        movement.observeSpeed(lastNmea, mph);
-                    }
-                }
-                if (gps.satellites.isUpdated()) {
-                    const auto value = gps.satellites.value();
-                    gpsSatellites.valid = nmeaFields.satellitesValid() && value <= 99;
-                    if (gpsSatellites.valid) gpsSatellites.set(value, lastNmea);
-                }
-                if (gps.hdop.isUpdated()) {
-                    const float value = gps.hdop.hdop();
-                    gpsHdop.valid = nmeaFields.hdopValid() && value > 0;
-                    if (gpsHdop.valid) gpsHdop.set(value, lastNmea);
-                }
-            }
-        }
+        drainGpsInput();
+        const auto gpsPoll = gpsService.diagnostics();
+        const uint32_t gpsPollGap = gpsPoll.gap;
+        const bool delayedGps = gpsPoll.delayed;
+        const uint32_t checksumsPassed = gps.passedChecksum() - gpsPassCount;
+        const uint32_t checksumsFailed = gps.failedChecksum() - gpsFailCount;
+        gpsPassCount = gps.passedChecksum();
+        gpsFailCount = gps.failedChecksum();
         movement.update(millis());
         const uint32_t gpsNow = millis();
         perception.observeGps(gpsNow, receivedNmea ? gpsNow - lastNmea : UINT32_MAX,
                               gps.location.isValid() ? gps.location.age() : UINT32_MAX, delayedGps);
         perception.observeMovement(movement.state());
         if (hasFix()) hadGpsFix = true;
-        surveyClock::sync(gps);
+        if (gpsService.trusted()) surveyClock::sync(gps);
         if (recording) {
             const uint32_t now = millis();
             advanceEvaluation(now);
             performance.observeGpsStatus(now, perception.gpsObservation(), gpsPollGap);
             performance.observeGps(now, gps.location.age(), receivedNmea ? now - lastNmea : UINT32_MAX,
-                                   gps.passedChecksum() - checksumsPassed, gps.failedChecksum() - checksumsFailed);
+                                   checksumsPassed, checksumsFailed);
             if (performance.contextDue(now)) {
                 const auto snapshot = perception.snapshot(now);
                 performance.observeContext(now, movement.state(), telemetry.snapshot(), ESP.getFreeHeap(), snapshot);
@@ -1752,6 +1880,7 @@ void loop() {
             serviceTelemetry(millis());
         }
     }
+    serviceCompanionRadios();
     usbRecordings::poll(recording, mountCard);
     redraw |= serviceBrain(millis());
     const uint32_t now = millis();
@@ -1766,17 +1895,24 @@ void loop() {
            displayedElapsedSeconds != elapsedSurveySeconds(now) ||
            displayedSpeedTenths != speedTenths()) && now - lastDraw >= config.mapDisplayMs
         : now - lastDraw >= (screen == Screen::Charging ? 500 : recording ? config.dashboardMs : config.idleDisplayMs);
-    if (redraw || due) {
+    const bool frame = redraw || due;
+    const bool paint = power.displayFrame(frame);
+    if (frame) {
         if (recording) {
             advanceEvaluation(now);
             performance.observeDisplayFrame();
         }
         const auto previousFrameAt = lastDraw;
         lastDraw = now;
-        if (recording && !redraw && screen == Screen::Dashboard &&
-            config.dashboardMs < OperatingProfiles::available()[profileIndex(defaultProfile)].dashboardMs)
+        if (!paint) {
+            if (screen == Screen::Map) noteMapFrame(now);
+        } else if (recording && !redraw && screen == Screen::Dashboard &&
+                   config.dashboardMs < OperatingProfiles::available()[profileIndex(defaultProfile)].dashboardMs)
             drawScheduledDashboard(previousFrameAt);
         else draw();
     }
-    delay(screen == Screen::Charging ? 25 : config.loopDelayMs);
+    if (input.wake) M5Cardputer.Display.setBrightness(idleBrightness);
+    const bool quiet = power.companion(recording, screen == Screen::Charging) &&
+        !power.screenAwake() && scanStage == ScanStage::Idle && !usbRecordings::busy() && !Serial1.available();
+    delay(screen == Screen::Charging ? 25 : quiet ? 20 : config.loopDelayMs);
 }

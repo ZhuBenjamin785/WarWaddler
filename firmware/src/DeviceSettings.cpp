@@ -8,6 +8,19 @@ constexpr char area[] = "ww-settings";
 constexpr char themeKey[] = "theme";
 constexpr char profileKey[] = "profile";
 constexpr char duckNameKey[] = "duck-name";
+constexpr char powerKey[] = "power";
+}
+
+devicePower::Preferences loadPower() {
+    Preferences preferences;
+    const auto fallback = devicePower::Preferences{};
+    return preferences.begin(area, true)
+        ? devicePower::Preferences::decode(preferences.getUChar(powerKey, fallback.encode())) : fallback;
+}
+
+bool savePower(devicePower::Preferences power) {
+    Preferences preferences;
+    return preferences.begin(area) && preferences.putUChar(powerKey, power.encode()) == sizeof(uint8_t);
 }
 
 uint8_t loadTheme() {

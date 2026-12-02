@@ -4,11 +4,11 @@ WarWaddler pairs a passive Wi-Fi and Bluetooth LE survey logger for the **M5Stac
 
 ## Download
 
-[Download WarWaddler 1.2.12](https://github.com/ZhuBenjamin785/WarWaddler/releases/tag/v1.2.12)
+[Download WarWaddler 1.2.13](https://github.com/ZhuBenjamin785/WarWaddler/releases/tag/v1.2.13)
 
 | Option | How to run |
 | --- | --- |
-| Windows installer | Run `WarWaddler-1.2.12-Setup.exe` for a per-user installation. |
+| Windows installer | Run `WarWaddler-1.2.13-Setup.exe` for a per-user installation. |
 | Portable ZIP | Extract the whole archive, then run `WarWaddler.exe`. |
 | Git checkout | Run [`app/WarWaddler.exe`](https://github.com/ZhuBenjamin785/WarWaddler/tree/main/app) from the cloned folder with its bundled `firmware` and `tools` directories. |
 
@@ -17,6 +17,10 @@ The Windows app supports Windows 11 and Windows 10 22H2 on x64. The installer, p
 ## Atlas
 
 The viewer opens to **All recordings**. The recording picker switches scan totals and discoveries to a single outing. Atlas shows scan dots, route coverage, detection count and signal strength. [Atlas guide](docs/atlas.md)
+
+## Cardputer power and signal count
+
+Idle mode blanks the screen while surveys continue. The firmware uses an SD-backed index to keep exact unique counts on long outings. [Power and signal index guide](docs/1.2.13-power-and-signal-index.md)
 
 ## WaddleBrain
 

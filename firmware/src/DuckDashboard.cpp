@@ -1,4 +1,5 @@
 #include "DuckDashboard.h"
+#include "SignalOverflow.h"
 #include "DeviceSettings.h"
 #include "DuckFood.h"
 #include "EnvironmentalTelemetry.h"
@@ -64,8 +65,7 @@ void countBox(lgfx::LGFXBase& out, int y, const char* label, bool available, uin
     out.fillRect(x + 1, y + 5, 2, 22, color(out, shade));
     words(out, x + 8, y + 4, shade, label);
     char value[16];
-    if (available) snprintf(value, sizeof(value), "%s%llu", lowerBound ? ">=" : "", static_cast<unsigned long long>(count));
-    else strcpy(value, "N/A");
+    formatSignalCount(value, available, count, !lowerBound);
     const int size = strlen(value) > 8 ? 1 : 2;
     words(out, x + 8, y + (size == 1 ? 19 : 15), Ink, value, size);
 }
@@ -190,9 +190,12 @@ void compose(lgfx::LGFXBase& out, const Dashboard& state) {
         snprintf(sensors, sizeof(sensors), "%s %d / %s", gps, state.satellites, state.sdReady ? "SD OK" : "SD --");
     else snprintf(sensors, sizeof(sensors), "%s / %s", gps, state.sdReady ? "SD OK" : "SD --");
     words(out, 6, 103, state.gpsFix ? Ink : Amber, sensors);
-    words(out, 6, 113, Ink, state.status);
+    char line[20];
+    snprintf(line, sizeof(line), "%.19s", state.status);
+    words(out, 6, 113, Ink, line);
     words(out, 6, 124, Olive, state.recording ? "R  STOP & SAVE" : "R  START WADDLING");
     countBox(out, 6, "WI-FI", true, state.wifi, Olive, state.indexLimited);
+    words(out, 194, 10, Blue, state.idlePower ? "Idle" : "Active");
     countBox(out, 44, "BLUETOOTH LE", state.bleReady, state.bluetooth, Blue, state.indexLimited);
     countBox(out, 82, "UNIQUE SIGNALS", true, uint64_t(state.wifi) + state.bluetooth, Amber, state.indexLimited);
     if (state.recording)
@@ -321,11 +324,12 @@ void composeBrain(lgfx::LGFXBase& out, const TelemetrySnapshot& state, uint8_t p
                   const OperatingProfiles& profiles, uint32_t now, bool profileSaved,
                   const PerformanceEvaluator& evaluation, const waddleBrain::LiveLearning& learning,
                   waddleBrain::ContextKey learningContext, const waddleBrain::ShadowAdvisor& shadow,
-                  const waddleBrain::AutonomousController& autonomous, const waddleBrain::BrainStorage& brain) {
+                  const waddleBrain::AutonomousController& autonomous, const waddleBrain::BrainStorage& brain,
+                  const devicePower::Hardware& hardware) {
     static constexpr const char* titles[] = { "MOVEMENT", "RADIO", "GPS QUALITY", "HARDWARE",
                                             "OPERATING PROFILE", "EVALUATION", "LIVE LEARNING", "CONTEXT ESTIMATES",
                                             "SHADOW DECISIONS", "SHADOW COUNTS", "AUTONOMOUS", "AUTO PROTECTION",
-                                            "BRAIN MANAGEMENT" };
+                                            "BRAIN MANAGEMENT", "HARDWARE / POWER" };
     static_assert(sizeof(titles) / sizeof(titles[0]) == brainPageCount, "Each brain page needs a title");
     words(out, 6, 4, Ink, "WaddleBrain", 2);
     out.fillRoundRect(167, 5, 67, 13, 3, color(out, Paper));
@@ -610,6 +614,31 @@ void composeBrain(lgfx::LGFXBase& out, const TelemetrySnapshot& state, uint8_t p
             if (decision.hasRecommendation) words(out, 12, 110, Ink, shadowReasonText(decision.proposal.reason));
             break;
         }
+        case brainPowerPage: {
+            char value[32];
+            brainText(out, 40, "Power / display", hardware.preferences.mode == devicePower::Mode::Idle
+                ? (hardware.displayAwake ? "Idle / awake" : "Idle / asleep") : "Active / awake");
+            snprintf(value, sizeof(value), "%s / %u MHz", devicePower::timeoutLabels[hardware.preferences.timeout], hardware.cpuMhz);
+            brainText(out, 49, "Timeout / CPU", value);
+            const auto seconds = [](uint64_t ms) { return static_cast<unsigned long long>(ms / 1000); };
+            snprintf(value, sizeof(value), "%llu / %llu s", seconds(hardware.usage.awakeMs), seconds(hardware.usage.asleepMs));
+            brainText(out, 58, "Screen on / off", value);
+            snprintf(value, sizeof(value), "%llu / %llu s", seconds(hardware.usage.surveyMs), seconds(hardware.usage.companionMs));
+            brainText(out, 67, "Survey / idle time", value);
+            snprintf(value, sizeof(value), "%llu s", seconds(hardware.usage.awakeMs + hardware.usage.asleepMs));
+            brainText(out, 76, "Uptime", value);
+            brainText(out, 85, "GNSS", hardware.gps);
+            if (hardware.batteryPercent >= 0 && hardware.millivolts > 0)
+                snprintf(value, sizeof(value), "%d%% / %d mV", hardware.batteryPercent, hardware.millivolts);
+            else if (hardware.millivolts > 0) snprintf(value, sizeof(value), "%d mV", hardware.millivolts);
+            else strcpy(value, "Unavailable");
+            brainText(out, 94, "Battery", value);
+            snprintf(value, sizeof(value), "%lu / %lu", static_cast<unsigned long>(hardware.usage.draws),
+                     static_cast<unsigned long>(hardware.usage.hiddenFrames));
+            brainText(out, 103, "Draws / skipped", value);
+            brainText(out, 112, "External power", hardware.vbus < 0 ? "Unknown" : hardware.vbus >= 4000 ? "Present" : "Absent");
+            break;
+        }
         case brainManagementPage: {
             using namespace waddleBrain;
             const auto& stats = learning.engine().statistics();
@@ -667,7 +696,7 @@ void composeBrain(lgfx::LGFXBase& out, const TelemetrySnapshot& state, uint8_t p
 }
 
 void composeSettings(lgfx::LGFXBase& out, int selected, int percent, bool recording,
-                     const char* message, const char* duckName) {
+                     const char* message, const char* duckName, devicePower::Preferences power) {
     words(out, 8, 7, Olive, "Settings", 2);
     drawBattery(out, percent, 187);
     out.drawFastHLine(8, 25, 224, color(out, Line));
@@ -696,6 +725,12 @@ void composeSettings(lgfx::LGFXBase& out, int selected, int percent, bool record
                 break;
             case deviceSettings::Setting::DuckProfile:
                 words(out, 136, y + 7, Blue, "Life and mood");
+                break;
+            case deviceSettings::Setting::Power:
+                words(out, 136, y + 7, Blue, power.mode == devicePower::Mode::Active ? "Active" : "Idle");
+                break;
+            case deviceSettings::Setting::DisplayTimeout:
+                words(out, 136, y + 7, Blue, devicePower::timeoutLabels[power.timeout]);
                 break;
         }
     }
@@ -806,8 +841,8 @@ void drawDashboard(const Dashboard& state) {
     render(themes[themeIndex], [&](lgfx::LGFXBase& out) { compose(out, state); });
 }
 
-void drawSettings(int selected, int batteryPercent, bool recording, const char* message, const char* duckName) {
-    render(themes[themeIndex], [&](lgfx::LGFXBase& out) { composeSettings(out, selected, batteryPercent, recording, message, duckName); });
+void drawSettings(int selected, int batteryPercent, bool recording, const char* message, const char* duckName, devicePower::Preferences power) {
+    render(themes[themeIndex], [&](lgfx::LGFXBase& out) { composeSettings(out, selected, batteryPercent, recording, message, duckName, power); });
 }
 
 void drawDuckName(const char* draft, const char* message) {
@@ -933,9 +968,10 @@ void drawBrain(const TelemetrySnapshot& state, uint8_t page, int32_t food,
                const OperatingProfiles& profiles, uint32_t now, bool profileSaved,
                const PerformanceEvaluator& evaluation, const waddleBrain::LiveLearning& learning,
                waddleBrain::ContextKey learningContext, const waddleBrain::ShadowAdvisor& shadow,
-               const waddleBrain::AutonomousController& autonomous, const waddleBrain::BrainStorage& brain) {
+               const waddleBrain::AutonomousController& autonomous, const waddleBrain::BrainStorage& brain,
+                  const devicePower::Hardware& hardware) {
     render(themes[themeIndex], [&](lgfx::LGFXBase& out) {
         composeBrain(out, state, page, food, profiles, now, profileSaved, evaluation, learning, learningContext,
-                     shadow, autonomous, brain);
+                     shadow, autonomous, brain, hardware);
     });
 }

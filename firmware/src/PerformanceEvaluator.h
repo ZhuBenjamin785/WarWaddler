@@ -107,6 +107,7 @@ public:
     void observeRecords(uint32_t committed, uint32_t dropped, uint32_t unconfirmed = 0);
     void startRadio(uint32_t now);
     void endRadio(uint32_t now, RadioSource source, bool completed);
+    // Canonical display workload proxy, including scheduled frames skipped with the backlight off.
     void observeDisplayFrame();
     void observeScanCycle(uint32_t ms);
     void observeScanFailure();

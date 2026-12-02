@@ -20,13 +20,20 @@ public:
     static constexpr size_t exactCapacity = 1024;
     static constexpr size_t recentCapacity = 128;
 
+    class Overflow {
+    public:
+        virtual Verdict observe(uint64_t id, Place here, double longitudeScale) = 0;
+    protected:
+        ~Overflow() = default;
+    };
+
     void clear() {
         for (auto& slot : slots) slot = 0;
         for (auto& bits : recentUsed) bits = 0;
         occupied = 0;
     }
 
-    Verdict observe(uint64_t id, Place here, double longitudeScale) {
+    Verdict observe(uint64_t id, Place here, double longitudeScale, Overflow* overflow = nullptr) {
         const uint32_t hash = bucket(id);
         size_t index = hash & (slotCount - 1);
         while (slots[index]) {
@@ -40,17 +47,19 @@ public:
             slots[index] = ++occupied;
             return FirstSeen;
         }
-        // The recent cache only decides whether to write another row, never whether
-        // a signal is new to the outing. A collision evicts an entry and can add rows.
         const size_t recentIndex = (hash >> 11) & (recentCapacity - 1);
         auto& bits = recentUsed[recentIndex / 32];
         const uint32_t mask = uint32_t(1) << (recentIndex % 32);
         Entry& entry = recent[recentIndex];
-        if ((bits & mask) && entry.id == id && !update(entry, here, longitudeScale))
+        if ((bits & mask) && entry.id == id && !moved(entry.place, here, longitudeScale))
             return Duplicate;
-        bits |= mask;
-        entry = {id, here};
-        return Unindexed;
+        // Only the exact backing index can confirm novelty after RAM fills.
+        const Verdict verdict = overflow ? overflow->observe(id, here, longitudeScale) : Unindexed;
+        if (verdict != Duplicate) {
+            bits |= mask;
+            entry = {id, here};
+        }
+        return verdict;
     }
 
     static bool moved(Place previous, Place current, double longitudeScale) {

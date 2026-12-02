@@ -19,10 +19,14 @@ foreach ($test in (Get-ChildItem -LiteralPath $PSScriptRoot -Filter '*Tests.cpp'
     if ($test.BaseName -eq 'RadioPolicyTests') {
         $inputs = @('-I', (Join-Path $PSScriptRoot 'stubs'), (Join-Path $source 'RadioPolicy.cpp'))
     }
-    if ($test.BaseName -eq 'WaddleLifeTests') {
+    if ($test.BaseName -eq 'SignalOverflowTests') {
+        $options += '-O2'
+        $inputs = @(Join-Path $source 'SignalOverflow.cpp')
+    }
+    if ($test.BaseName -in @('WaddleLifeTests','PowerModeTests')) {
         $options += '-O2'
         $inputs = @('-I', (Join-Path $PSScriptRoot 'stubs')) + $units +
-            (@('DuckCalendar', 'WaddleLife', 'WaddleMood', 'WaddleLifeStore', 'SurveyClock', 'DeviceSettings') |
+            (@('DuckCalendar', 'WaddleLife', 'WaddleMood', 'WaddleLifeStore', 'SurveyClock', 'DeviceSettings', 'RouteTrack') |
              ForEach-Object { Join-Path $source "$_.cpp" })
     }
     & $Compiler -std=c++11 -DWADDLEBRAIN_NATIVE_TESTS -Wall -Wextra -Werror @options -I $source $test.FullName @inputs -o $binary
