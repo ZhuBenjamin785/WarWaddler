@@ -35,10 +35,10 @@ namespace SignalRoute
         private static readonly Brush Blue = SurveyMap.Paint("#345E74"), Amber = SurveyMap.Paint("#86551A");
         private readonly SurveyMap map = new SurveyMap();
         private readonly ViewerSettings settings = ViewerSettings.Load();
-        private readonly Grid views = new Grid();
-        private FrameworkElement outingView;
-        private AtlasPanel atlas;
-        private bool individualStarted;
+        private readonly AtlasPanel atlas;
+        private readonly Action<bool> switchMap;
+        private readonly TextBlock lifetimeValue = Label("Loading…", 12, MainText);
+        private bool atlasVisible;
         private readonly ListBox networks = new ListBox();
         private readonly TextBox search = new TextBox();
         private readonly ComboBox radioPicker = new ComboBox();
@@ -79,9 +79,7 @@ namespace SignalRoute
             root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             root.RowDefinitions.Add(new RowDefinition());
             root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            outingView = root;
-            views.Children.Add(outingView);
-            Content = views;
+            Content = root;
 
             var header = new DockPanel { Margin = new Thickness(0, 0, 0, 17), LastChildFill = true };
             root.Children.Add(header);
@@ -206,12 +204,15 @@ namespace SignalRoute
             System.Windows.Automation.AutomationProperties.SetName(heatPicker, "Heatmap mode");
             nav.Children.Add(streets);
             nav.Children.Add(heatPicker);
-            nav.Children.Add(ActionButton("−", () => map.ZoomBy(-0.5), false, "Zoom out"));
-            nav.Children.Add(ActionButton("+", () => map.ZoomBy(0.5), false, "Zoom in"));
-            nav.Children.Add(ActionButton("World", map.ShowWorld));
-            nav.Children.Add(ActionButton("Fit route", map.Fit));
-            nav.Children.Add(ActionButton("Atlas", OpenAtlas));
-            toolbar.Children.Add(Label("Survey map", 17, MainText, true));
+            nav.Children.Add(ActionButton("−", () => ZoomMap(-0.5), false, "Zoom out"));
+            nav.Children.Add(ActionButton("+", () => ZoomMap(0.5), false, "Zoom in"));
+            nav.Children.Add(ActionButton("World", () => { if (atlasVisible) atlas.ShowWorld(); else map.ShowWorld(); }));
+            var fitMap = ActionButton("Fit route", () => { if (atlasVisible) atlas.FitView(); else map.Fit(); });
+            var toggleMap = ActionButton("Atlas map", () => switchMap(!atlasVisible));
+            nav.Children.Add(fitMap);
+            nav.Children.Add(toggleMap);
+            var mapTitle = Label("Survey map", 17, MainText, true);
+            toolbar.Children.Add(mapTitle);
 
             var summaryBox = new Expander { Header = "Waddle summary", IsExpanded = true, Foreground = MainText,
                 Margin = new Thickness(13, 0, 13, 5) };
@@ -233,6 +234,10 @@ namespace SignalRoute
             summaryTop.Children.Add(coverage);
             summaryPanel.Children.Add(summaryTop);
             summaryPanel.Children.Add(SummaryGrid());
+            var lifetime = new WrapPanel { Margin = new Thickness(0, 6, 0, 0) };
+            lifetime.Children.Add(Label("Lifetime signals  ", 12, MainText, true));
+            lifetime.Children.Add(lifetimeValue);
+            summaryPanel.Children.Add(lifetime);
             var cleanupRow = new DockPanel { Margin = new Thickness(0, 4, 0, 0) };
             removeUnlocated = ActionButton("Remove unlocated observations", RemoveUnlocated,
                                            false, "Save and open a cleaned CSV copy while keeping the original.");
@@ -300,24 +305,41 @@ namespace SignalRoute
                 HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Bottom
             };
             mapLayers.Children.Add(attribution);
-            var viewer = new Border { Background = Base, BorderBrush = Edge, BorderThickness = new Thickness(0, 1, 0, 1), Child = mapLayers };
+            var mapViews = new Grid();
+            mapViews.Children.Add(mapLayers);
+            atlas = new AtlasPanel(settings, InspectArchived, UpdateLifetime);
+            mapViews.Children.Add(atlas);
+            var viewer = new Border { Background = Base, BorderBrush = Edge, BorderThickness = new Thickness(0, 1, 0, 1), Child = mapViews };
             mapPanel.Children.Add(viewer);
             map.SamplePicked += ShowSample;
-            map.TileStatus += value => mapStatus.Text = value;
-            streets.Checked += (sender, args) =>
+            map.TileStatus += value => { if (!atlasVisible) mapStatus.Text = value; };
+            atlas.TileStatus += value => { if (atlasVisible) mapStatus.Text = value; };
+            Action showBasemap = () =>
             {
-                mapStatus.Text = "OpenStreetMap";
-                attribution.Visibility = Visibility.Visible;
-                map.SetStreets(true);
+                bool enabled = streets.IsChecked == true;
+                mapStatus.Text = enabled ? "OpenStreetMap" : "Offline grid";
+                if (atlasVisible) atlas.SetBasemap(enabled);
+                else
+                {
+                    settings.Basemap = enabled;
+                    attribution.Visibility = enabled ? Visibility.Visible : Visibility.Collapsed;
+                    map.SetStreets(enabled);
+                }
             };
-            streets.Unchecked += (sender, args) =>
+            streets.Checked += (sender, args) => showBasemap();
+            streets.Unchecked += (sender, args) => showBasemap();
+            switchMap = showAtlas =>
             {
-                mapStatus.Text = "Offline grid";
-                attribution.Visibility = Visibility.Collapsed;
-                map.SetStreets(false);
+                atlasVisible = showAtlas;
+                atlas.Visibility = showAtlas ? Visibility.Visible : Visibility.Collapsed;
+                mapLayers.Visibility = showAtlas ? Visibility.Collapsed : Visibility.Visible;
+                heatPicker.Visibility = colors.Visibility = showAtlas ? Visibility.Collapsed : Visibility.Visible;
+                mapTitle.Text = showAtlas ? "Atlas map" : "Survey map";
+                toggleMap.Content = showAtlas ? "Outing map" : "Atlas map";
+                fitMap.Content = showAtlas ? "Fit Atlas" : "Fit route";
+                streets.IsChecked = showAtlas ? settings.AtlasBasemap : settings.Basemap;
+                showBasemap();
             };
-            attribution.Visibility = settings.Basemap ? Visibility.Visible : Visibility.Collapsed;
-            streets.IsChecked = settings.Basemap;
 
             fileStatus = Label("Ready to open a WarWaddler recording", 12, Subtle);
             fileStatus.TextTrimming = TextTrimming.CharacterEllipsis;
@@ -338,15 +360,11 @@ namespace SignalRoute
             var shortcut = (RoutedUICommand)((KeyBinding)InputBindings[0]).Command;
             CommandBindings.Add(new CommandBinding(shortcut, (sender, args) => OpenRecording(),
                                                    (sender, args) => args.CanExecute = openButton.IsEnabled));
-            if (settings.StartInAtlas) OpenAtlas();
-            Loaded += (sender, args) =>
-            {
-                if (!settings.StartInAtlas && !individualStarted) ShowIndividual();
-            };
+            switchMap(settings.StartInAtlas);
+            Loaded += (sender, args) => OpenLatestRecording();
             Closing += (sender, args) =>
             {
-                if (atlas != null) atlas.Shutdown();
-                settings.Basemap = streets.IsChecked == true;
+                atlas.Shutdown();
                 settings.GpsOnly = gpsOnly.IsChecked == true;
                 settings.InterpolationSeconds = gpsGapMs / 1000;
                 settings.Save();
@@ -386,41 +404,29 @@ namespace SignalRoute
         private async void ImportRecordings()
         {
             var dialog = new ImportWindow { Owner = this };
-            if (dialog.ShowDialog() == true)
-            {
-                ShowIndividual(false);
-                await OpenRecordingFile(dialog.SelectedPath);
-            }
-            await Atlas().ScanSavedRecordings();
+            if (dialog.ShowDialog() == true) await OpenRecordingFile(dialog.SelectedPath);
+            await atlas.ScanSavedRecordings();
         }
 
-        private AtlasPanel Atlas()
+        private void ZoomMap(double amount)
         {
-            if (atlas != null) return atlas;
-            atlas = new AtlasPanel(settings, InspectArchived, () => ShowIndividual(), ImportRecordings,
-                ShowBrain, ShowDuck, ShowFlash, () => AppIdentity.ShowAbout(this)) { Visibility = Visibility.Collapsed };
-            views.Children.Add(atlas);
-            return atlas;
+            if (atlasVisible) atlas.ZoomBy(amount);
+            else map.ZoomBy(amount);
         }
 
-        private void OpenAtlas()
+        private void UpdateLifetime(AtlasLifetime totals)
         {
-            outingView.Visibility = Visibility.Collapsed;
-            Atlas().Visibility = Visibility.Visible;
-        }
-
-        private void ShowIndividual(bool openLatest = true)
-        {
-            if (atlas != null) atlas.Visibility = Visibility.Collapsed;
-            outingView.Visibility = Visibility.Visible;
-            if (individualStarted) return;
-            individualStarted = true;
-            if (openLatest) OpenLatestRecording();
+            lifetimeValue.Text = String.Format("{0:N0} total  ·  {1:N0} Wi-Fi  ·  {2:N0} BLE{3}",
+                totals.Total, totals.Wifi, totals.Bluetooth, totals.MissingOutings == 0 ? "" : "  ·  Partial");
+            lifetimeValue.ToolTip = String.Format("Distinct discoveries summed per imported outing, including unlocated signals. " +
+                "Recorded observations: {0:N0} Wi-Fi and {1:N0} BLE.{2}",
+                totals.WifiObservations, totals.BluetoothObservations, totals.MissingOutings == 0 ? "" :
+                String.Format(" Totals are still missing data for {0:N0} outings.", totals.MissingOutings));
         }
 
         private async void InspectArchived(string path, string name)
         {
-            ShowIndividual(false);
+            switchMap(false);
             await OpenRecordingFile(path, name);
         }
 
@@ -436,7 +442,7 @@ namespace SignalRoute
             {
                 var data = await Task.Run(() => Survey.LoadFile(path));
                 await DisplayRecording(data, archivedName ?? Path.GetFileName(path), true);
-                if (archivedName == null) await Atlas().AddRecording(path);
+                if (archivedName == null) await atlas.AddRecording(path);
             }
             catch (Exception ex)
             {
@@ -449,6 +455,7 @@ namespace SignalRoute
 
         internal async void LoadDemo()
         {
+            switchMap(false);
             SetRecordingBusy(true);
             try
             {

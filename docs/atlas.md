@@ -1,6 +1,8 @@
 # WarWaddler Atlas
 
-Atlas is the Windows app’s default view. It loads saved coverage in the background and adds outings imported through USB or CSV. Use **Open outing** to inspect a selected recording and **Individual view** for the existing one-outing viewer. **Fit Atlas** frames accumulated coverage and **World** shows the global map. **Open at launch** sets your default view. Atlas remembers your layer, zoom and center. Use **Show cells** to inspect the aggregation grid. Turn off **Basemap** to use the offline grid, or pan through previously cached OpenStreetMap tiles.
+Atlas opens in the original map panel and adds outings imported through USB or CSV. Choose **Outing map** to see the current outing, or select **Inspect outing** to load a recording from the Atlas library. **Fit Atlas** frames accumulated coverage and **World** shows the global map. Under **Options**, **Open Atlas at launch** selects the starting map and **Show cells** displays the aggregation grid. Atlas remembers your layer, zoom and center. Turn off **Basemap** for the offline grid, or pan through previously cached OpenStreetMap tiles.
+
+The **Waddle summary** keeps the current outing’s discovery, observation and GPS breakdown. **Lifetime signals** sums the distinct Wi-Fi and BLE discoveries in the imported library, including recordings without GPS. A signal counts once within an outing and can count again in another. The app does not correlate private identifiers across outings. Hover over the lifetime totals for the observation counts. Older archives are counted in the background. If an archive is unavailable, the summary marks the totals as partial.
 
 | Layer | Meaning |
 | --- | --- |

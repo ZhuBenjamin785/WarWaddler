@@ -54,6 +54,7 @@ namespace SignalRoute
                 TestView(root, store);
                 TestDateLine(root, store);
                 AtlasRouteTests.Run(root, Check);
+                TestLifetime(root);
                 TestLarge(root, store);
                 AtlasRouteTests.Benchmark(store, Check);
                 TestPreferences(root);
@@ -215,6 +216,39 @@ namespace SignalRoute
             Check(Math.Abs(area(equator) - area(high)) < 1e-9 &&
                 Math.Abs(area(high) - AtlasGeography.SquareKm(AtlasGeography.Finest)) < 1e-9,
                 "physical cell area is consistent at the equator and 75 degrees north");
+        }
+
+        private static void TestLifetime(string root)
+        {
+            string directory = Path.Combine(root, "lifetime");
+            var store = new AtlasStore(directory);
+            string original = Write(root, "lifetime-first", Survey.Header +
+                "\n1000,42,-71,1000000000000001,6,-55,wifi\n" +
+                "2000,,,1000000000000001,6,-57,wifi\n" +
+                "3000,,,1000000000000002,6,-55,wifi\n" +
+                "4000,,,1000000000000001,,-63,ble\n" +
+                "5000,42,-71,1000000000000003,,-70,cell\n");
+            string next = Write(root, "lifetime-second", Survey.Header +
+                "\n2000,,,1000000000000001,6,-60,wifi\n" +
+                "3000,,,1000000000000001,,-63,ble\n");
+            string copy = Path.Combine(root, "lifetime-duplicate.csv");
+            File.Copy(original, copy);
+            Check(store.Import(original, NoCancel) && !store.Import(copy, NoCancel), "lifetime totals skip a renamed duplicate recording");
+            var added = store.Lifetime();
+            Check(added.Total == 3 && added.Wifi == 2 && added.Bluetooth == 1 && added.WifiObservations == 3 &&
+                added.BluetoothObservations == 1 && store.Summary("").Observations == 2,
+                "lifetime includes unmapped discoveries, deduplicates within each radio and leaves map statistics intact");
+            store.Import(next, NoCancel);
+            var totals = store.Lifetime();
+            Check(totals.Total == 5 && totals.Wifi == 3 && totals.Bluetooth == 2 && totals.MissingOutings == 0,
+                "new outings update lifetime Wi-Fi and BLE totals without correlating IDs across outings");
+            var before = store.Summary("");
+            using (var db = new AtlasSqlite(Path.Combine(directory, "Atlas.sqlite3")))
+                db.Execute("DROP TABLE outing_signal_totals;");
+            var upgraded = new AtlasStore(directory);
+            Check(upgraded.Lifetime().MissingOutings == 2 && upgraded.BackfillRoutes(NoCancel) == 0 &&
+                upgraded.Lifetime().Equals(totals) && upgraded.Summary("").Equals(before),
+                "existing Atlas archives backfill lifetime signals without altering geography");
         }
 
         private static void TestPreferences(string root)

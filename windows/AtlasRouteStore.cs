@@ -21,7 +21,8 @@ namespace SignalRoute
         {
             var pending = new List<string>();
             using (var db = Open())
-            using (var query = db.Prepare("SELECT id FROM outings LEFT JOIN route_indexed ON id=outing WHERE outing IS NULL ORDER BY rowid"))
+            using (var query = db.Prepare("SELECT o.id FROM outings o LEFT JOIN route_indexed r ON o.id=r.outing " +
+                "LEFT JOIN outing_signal_totals t ON o.id=t.outing WHERE r.outing IS NULL OR t.outing IS NULL ORDER BY o.rowid"))
                 while (query.Read()) pending.Add(query.Text(0));
             int unavailable = 0;
             for (int i = 0; i < pending.Count; ++i)
@@ -32,11 +33,16 @@ namespace SignalRoute
                 {
                     using (var reader = File.OpenText(file))
                     {
-                        var route = AtlasRoute.Read(Survey.Load(reader, token), token);
+                        var survey = Survey.Load(reader, token);
                         using (var db = Open())
                         {
                             db.Execute("BEGIN IMMEDIATE");
-                            try { SaveRoutes(db, id, route, token); db.Execute("COMMIT"); }
+                            try
+                            {
+                                SaveRoutes(db, id, () => AtlasRoute.Read(survey, token), token);
+                                SaveLifetime(db, id, survey);
+                                db.Execute("COMMIT");
+                            }
                             catch { db.Execute("ROLLBACK"); throw; }
                         }
                     }
@@ -49,13 +55,14 @@ namespace SignalRoute
             return unavailable;
         }
 
-        private static void SaveRoutes(AtlasSqlite db, string id, List<AtlasRoutePoint> route, CancellationToken token)
+        private static void SaveRoutes(AtlasSqlite db, string id, Func<List<AtlasRoutePoint>> read, CancellationToken token)
         {
             using (var known = db.Prepare("SELECT 1 FROM route_indexed WHERE outing=?"))
             {
                 known.Set(1, id);
                 if (known.Read()) return;
             }
+            var route = read();
             using (var point = db.Prepare("INSERT INTO route_points VALUES(?,?,?,?,?,?,?)"))
                 for (int i = 0; i < route.Count; ++i)
                 {

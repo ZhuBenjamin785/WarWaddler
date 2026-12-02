@@ -33,13 +33,15 @@ namespace SignalRoute
         private readonly ComboBox scopes, modes, radios, outings;
         private readonly ViewerSettings settings;
         private readonly Action<string, string> inspect;
-        private readonly CheckBox cells;
+        private readonly Action<AtlasLifetime> updateLifetime;
+        private readonly MenuItem cells;
+        private readonly Border attribution;
         private readonly SemaphoreSlim writers = new SemaphoreSlim(1);
         private Task ready;
         private AtlasPosition? pendingView;
         private bool interaction, positionReady;
         private readonly TextBlock summary, legend, details, status;
-        private readonly Button open, fit, import;
+        private readonly Button open, import;
         private readonly DispatcherTimer refresh = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(85) };
         private readonly CancellationTokenSource lifetime = new CancellationTokenSource();
         private CancellationTokenSource request;
@@ -50,67 +52,53 @@ namespace SignalRoute
         private AtlasEvidence aggregate;
         private AtlasMode Mode { get { return (AtlasMode)modes.SelectedIndex; } }
         private AtlasOuting Outing { get { return outings.SelectedItem as AtlasOuting; } }
-        internal AtlasPanel(ViewerSettings settings, Action<string, string> inspect, Action individual,
-            Action cardputer, Action brain, Action duck, Action flash, Action about)
+        internal AtlasPanel(ViewerSettings settings, Action<string, string> inspect,
+            Action<AtlasLifetime> updateLifetime)
         {
             this.settings = settings;
             this.inspect = inspect;
+            this.updateLifetime = updateLifetime;
             pendingView = settings.AtlasViewport;
             Background = CustardTheme.Background;
             FontFamily = new FontFamily("Segoe UI");
-            FontSize = 14;
-            var root = new DockPanel { Margin = new Thickness(16) };
+            FontSize = 12;
+            var root = new DockPanel();
             Content = root;
 
-            var header = new StackPanel { Margin = new Thickness(0, 0, 0, 8) };
-            DockPanel.SetDock(header, Dock.Top);
-            root.Children.Add(header);
-            header.Children.Add(new TextBlock { Text = "WarWaddler Atlas", FontSize = 28, FontWeight = FontWeights.SemiBold,
-                Foreground = CustardTheme.Ink, Margin = new Thickness(0, 0, 0, 8) });
-            var filters = new WrapPanel();
-            header.Children.Add(filters);
-            scopes = Picker(filters, "Outing scope", 138, "All outings", "Selected outing", "Latest outing");
-            outings = Picker(filters, "Recording", 280);
-            modes = Picker(filters, "Atlas layer", 194, Labels);
-            radios = Picker(filters, "Comparable radio", 124, "Wi-Fi", "Bluetooth LE");
+            var filters = new WrapPanel { Margin = new Thickness(10, 5, 2, 0) };
+            DockPanel.SetDock(filters, Dock.Top);
+            root.Children.Add(filters);
+            scopes = Picker(filters, "Outing scope", 114, "All outings", "Selected outing", "Latest outing");
+            modes = Picker(filters, "Atlas layer", 176, Labels);
+            radios = Picker(filters, "Comparable radio", 95, "Wi-Fi", "BLE");
+            outings = Picker(filters, "Recording", 174);
+            open = Button(filters, "Inspect outing", OpenOuting);
             import = Button(filters, "Import CSVs", ImportFiles);
-            open = Button(filters, "Open outing", OpenOuting);
 
-            var actions = new WrapPanel();
-            header.Children.Add(actions);
-            Button(actions, "Individual view", individual);
-            Button(actions, "Import from Cardputer", cardputer);
-            Button(actions, "WaddleBrain", brain);
-            Button(actions, "Duck Profile", duck);
-            Button(actions, "Flash firmware", flash);
-            Button(actions, "About", about);
+            var options = Button(filters, "Options", null);
+            var menu = new ContextMenu { PlacementTarget = options };
+            options.ContextMenu = menu;
+            options.Click += (sender, args) => menu.IsOpen = true;
+            cells = new MenuItem { Header = "Show cells", IsCheckable = true, IsChecked = settings.AtlasCells };
+            var startup = new MenuItem { Header = "Open Atlas at launch", IsCheckable = true, IsChecked = settings.StartInAtlas };
+            startup.Click += (sender, args) => { settings.StartInAtlas = startup.IsChecked; settings.Save(); };
+            menu.Items.Add(cells);
+            menu.Items.Add(startup);
 
-            var footer = new StackPanel { Margin = new Thickness(0, 8, 0, 0) };
+            var footer = new StackPanel { Margin = new Thickness(10, 4, 10, 3) };
             DockPanel.SetDock(footer, Dock.Bottom);
             root.Children.Add(footer);
             summary = Footer(footer, true); legend = Footer(footer, false);
             details = Footer(footer, false); status = Footer(footer, false);
+            status.Foreground = CustardTheme.Olive;
 
-            var controls = new WrapPanel { Margin = new Thickness(0, 0, 0, 6) };
-            DockPanel.SetDock(controls, Dock.Top);
-            root.Children.Add(controls);
-            var basemap = new CheckBox { Content = "Basemap", IsChecked = settings.AtlasBasemap, Foreground = CustardTheme.Ink,
-                VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(3, 0, 10, 4) };
-            controls.Children.Add(basemap);
-            Button(controls, "−", () => Navigate(() => map.ZoomBy(-0.5))).ToolTip = "Zoom out";
-            Button(controls, "+", () => Navigate(() => map.ZoomBy(0.5))).ToolTip = "Zoom in";
-            Button(controls, "World", () => Navigate(map.ShowWorld));
-            fit = Button(controls, "Fit Atlas", () => Navigate(FitAtlas));
-            cells = new CheckBox { Content = "Show cells", IsChecked = settings.AtlasCells, Foreground = CustardTheme.Ink,
-                VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(6, 0, 12, 4),
-                ToolTip = "Inspect the cells behind the route statistics." };
-            controls.Children.Add(cells);
-            controls.Children.Add(new TextBlock { Text = "Open at launch", VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(0, 0, 6, 5), Foreground = CustardTheme.Muted });
-            var startup = Picker(controls, "Default map view", 133, "Atlas", "Individual view");
-            startup.SelectedIndex = settings.StartInAtlas ? 0 : 1;
-            startup.SelectionChanged += (sender, args) => { settings.StartInAtlas = startup.SelectedIndex == 0; settings.Save(); };
-            var attribution = new TextBlock { Margin = new Thickness(10, 3, 0, 0) };
+            var surface = new Grid { ClipToBounds = true };
+            root.Children.Add(surface);
+            surface.Children.Add(map);
+            layer = new AtlasLayer(map);
+            surface.Children.Add(layer);
+
+            var credit = new TextBlock { FontSize = 11 };
             var osm = new Hyperlink(new Run("© OpenStreetMap contributors")) {
                 NavigateUri = new Uri("https://www.openstreetmap.org/copyright"), Foreground = CustardTheme.Olive };
             osm.RequestNavigate += (sender, args) =>
@@ -120,23 +108,12 @@ namespace SignalRoute
                 catch (System.ComponentModel.Win32Exception) { status.Text = "OpenStreetMap attribution could not be opened."; }
                 args.Handled = true;
             };
-            attribution.Inlines.Add(osm);
-            controls.Children.Add(attribution);
-            RoutedEventHandler toggle = (sender, args) =>
-            {
-                settings.AtlasBasemap = basemap.IsChecked == true;
-                map.SetStreets(settings.AtlasBasemap);
-                attribution.Visibility = settings.AtlasBasemap ? Visibility.Visible : Visibility.Hidden;
-            };
-            basemap.Checked += toggle; basemap.Unchecked += toggle;
-            toggle(null, null);
-
-            var surface = new Grid();
-            root.Children.Add(new Border { BorderBrush = CustardTheme.Border, BorderThickness = new Thickness(1),
-                ClipToBounds = true, Child = surface });
-            surface.Children.Add(map);
-            layer = new AtlasLayer(map);
-            surface.Children.Add(layer);
+            credit.Inlines.Add(osm);
+            attribution = new Border { Child = credit, Background = CustardTheme.Paper, CornerRadius = new CornerRadius(4),
+                Padding = new Thickness(7, 3, 7, 3), Margin = new Thickness(0, 0, 10, 9),
+                HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Bottom };
+            surface.Children.Add(attribution);
+            SetBasemap(settings.AtlasBasemap);
 
             modes.SelectedIndex = (int)settings.AtlasLayer;
             radios.SelectedIndex = settings.AtlasBluetooth ? 1 : 0;
@@ -193,6 +170,26 @@ namespace SignalRoute
             refresh.Stop();
             lifetime.Cancel();
             if (request != null) request.Cancel();
+        }
+
+        internal event Action<string> TileStatus
+        {
+            add { map.TileStatus += value; }
+            remove { map.TileStatus -= value; }
+        }
+
+        internal void SetBasemap(bool on)
+        {
+            settings.AtlasBasemap = on;
+            map.SetStreets(on);
+            attribution.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        internal void ZoomBy(double amount) { Navigate(() => map.ZoomBy(amount)); }
+        internal void ShowWorld() { Navigate(map.ShowWorld); }
+        internal void FitView()
+        {
+            if (store != null && library.Count != 0) Navigate(FitAtlas);
         }
 
         private void Navigate(Action action)
@@ -259,9 +256,10 @@ namespace SignalRoute
         private async Task ReloadLibrary()
         {
             var selected = Outing;
-            var loaded = await Task.Run(() => store.Outings(), lifetime.Token);
+            var loaded = await Task.Run(() => Tuple.Create(store.Outings(), store.Lifetime()), lifetime.Token);
             if (lifetime.IsCancellationRequested) return;
-            library = loaded;
+            library = loaded.Item1;
+            updateLifetime(loaded.Item2);
             rebuilding = true;
             outings.ItemsSource = library;
             outings.SelectedItem = selected == null ? library.FirstOrDefault() :
@@ -368,8 +366,7 @@ namespace SignalRoute
             import.IsEnabled = ready && !importing;
             outings.IsEnabled = ready && library.Count != 0 && scopes.SelectedIndex != 2;
             open.IsEnabled = ready && (scopes.SelectedIndex == 2 ? library.Count != 0 : Outing != null);
-            fit.IsEnabled = ready && library.Count != 0;
-            radios.IsEnabled = Mode == AtlasMode.Activity;
+            radios.Visibility = Mode == AtlasMode.Activity ? Visibility.Visible : Visibility.Collapsed;
             legend.Text = Legends[(int)Mode];
         }
 
@@ -467,15 +464,16 @@ namespace SignalRoute
             var control = new Button { Content = text, Template = CustardTheme.Button, Padding = new Thickness(9, 4, 9, 4),
                 Margin = new Thickness(0, 0, 6, 5), Foreground = CustardTheme.Ink, Background = CustardTheme.Paper,
                 BorderBrush = CustardTheme.Border };
-            control.Click += (sender, args) => action();
+            if (action != null) control.Click += (sender, args) => action();
             parent.Children.Add(control);
             return control;
         }
 
         private static TextBlock Footer(Panel parent, bool bold)
         {
-            var text = new TextBlock { Foreground = CustardTheme.Muted, TextWrapping = TextWrapping.Wrap, MinHeight = 19,
+            var text = new TextBlock { Foreground = CustardTheme.Muted, TextTrimming = TextTrimming.CharacterEllipsis, MinHeight = 15,
                 FontWeight = bold ? FontWeights.SemiBold : FontWeights.Normal };
+            text.SetBinding(ToolTipProperty, new System.Windows.Data.Binding("Text") { Source = text });
             parent.Children.Add(text);
             return text;
         }
