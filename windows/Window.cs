@@ -40,6 +40,9 @@ namespace SignalRoute
         private readonly TextBlock lifetimeValue = Label("Loading…", 12, MainText);
         private bool atlasVisible;
         private readonly ListBox networks = new ListBox();
+        private readonly ComboBox recordingPicker = new ComboBox();
+        private const string AllRecordings = "All recordings";
+        private bool scopeReady, changingPicker, recordingBusy, pendingLibraryRefresh, showingLibrary;
         private readonly TextBox search = new TextBox();
         private readonly ComboBox radioPicker = new ComboBox();
         private readonly ComboBox heatPicker = new ComboBox();
@@ -121,8 +124,16 @@ namespace SignalRoute
             DockPanel.SetDock(top, Dock.Top);
             sidebar.Children.Add(top);
             var stats = new UniformGrid { Columns = 2, Margin = new Thickness(0, 0, 0, 9) };
+            top.Children.Add(recordingPicker);
+            recordingPicker.Margin = new Thickness(0, 0, 0, 8);
+            recordingPicker.MinHeight = 26;
+            recordingPicker.Background = Panel;
+            recordingPicker.BorderBrush = Edge;
+            recordingPicker.ToolTip = "Show all saved scans or inspect a single recording.";
+            System.Windows.Automation.AutomationProperties.SetName(recordingPicker, "Recording scope");
+            recordingPicker.SelectionChanged += (sender, args) => ChangeRecordingScope();
             top.Children.Add(stats);
-            sampleValue = AddStat(stats, "Mapped scans");
+            sampleValue = AddStat(stats, "Saved scans");
             networkValue = AddStat(stats, "Unique discoveries");
             top.Children.Add(Label("Signals", 17, MainText, true));
             radioPicker.ItemsSource = new[] { "All radios", "Wi-Fi", "Bluetooth LE", "Cell towers" };
@@ -208,7 +219,7 @@ namespace SignalRoute
             nav.Children.Add(ActionButton("+", () => ZoomMap(0.5), false, "Zoom in"));
             nav.Children.Add(ActionButton("World", () => { if (atlasVisible) atlas.ShowWorld(); else map.ShowWorld(); }));
             var fitMap = ActionButton("Fit route", () => { if (atlasVisible) atlas.FitView(); else map.Fit(); });
-            var toggleMap = ActionButton("Atlas map", () => switchMap(!atlasVisible));
+            var toggleMap = ActionButton("Atlas map", ToggleMap);
             nav.Children.Add(fitMap);
             nav.Children.Add(toggleMap);
             var mapTitle = Label("Survey map", 17, MainText, true);
@@ -283,6 +294,7 @@ namespace SignalRoute
             radioPicker.SelectionChanged += (sender, args) =>
             {
                 map.SetRadio(SelectedRadio);
+                if (atlas != null) atlas.SetObservationRadio(SelectedRadio);
                 FilterNetworks();
                 UpdateHeatLegend();
             };
@@ -308,6 +320,7 @@ namespace SignalRoute
             var mapViews = new Grid();
             mapViews.Children.Add(mapLayers);
             atlas = new AtlasPanel(settings, InspectArchived, UpdateLifetime);
+            atlas.LibraryChanged += UpdateRecordingLibrary;
             mapViews.Children.Add(atlas);
             var viewer = new Border { Background = Base, BorderBrush = Edge, BorderThickness = new Thickness(0, 1, 0, 1), Child = mapViews };
             mapPanel.Children.Add(viewer);
@@ -361,7 +374,7 @@ namespace SignalRoute
             CommandBindings.Add(new CommandBinding(shortcut, (sender, args) => OpenRecording(),
                                                    (sender, args) => args.CanExecute = openButton.IsEnabled));
             switchMap(settings.StartInAtlas);
-            Loaded += (sender, args) => OpenLatestRecording();
+            Loaded += (sender, args) => OpenSavedRecordings();
             Closing += (sender, args) =>
             {
                 atlas.Shutdown();
@@ -371,26 +384,107 @@ namespace SignalRoute
             };
         }
 
-        private async void OpenLatestRecording()
+        private async void OpenSavedRecordings()
         {
             SetRecordingBusy(true);
             fileStatus.Text = "Looking for saved recordings…";
             try
             {
-                var latest = await Task.Run(() =>
-                {
-                    UserStorage.MigrateRecordings();
-                    return Survey.LoadLatestRecording(CardputerImport.RecordingsFolder);
-                });
-                if (latest == null) fileStatus.Text = "No saved recordings with readings";
-                else await DisplayRecording(latest.Item1, latest.Item2, true);
-            }
-            catch (Exception error)
-            {
-                if (!(error is IOException || error is UnauthorizedAccessException)) throw;
-                fileStatus.Text = "Could not access saved recordings";
+                await atlas.Start();
+                scopeReady = true;
+                SetRecordingChoices(null);
+                recordingPicker.SelectedIndex = !settings.StartInAtlas && atlas.Recordings.Count != 0 ? 1 : 0;
             }
             finally { SetRecordingBusy(false); }
+            if (scopeReady) await LoadRecordingScope();
+        }
+
+        private void SetRecordingChoices(string selected)
+        {
+            var choices = new List<object> { AllRecordings };
+            choices.AddRange(atlas.Recordings);
+            changingPicker = true;
+            recordingPicker.ItemsSource = choices;
+            recordingPicker.SelectedItem = selected == null ? AllRecordings :
+                (object)atlas.Recordings.FirstOrDefault(item => item.Id == selected);
+            changingPicker = false;
+        }
+
+        private void UpdateRecordingLibrary()
+        {
+            if (!scopeReady) return;
+            var selected = recordingPicker.SelectedItem as AtlasOuting;
+            if (selected != null || showingLibrary) SetRecordingChoices(selected == null ? null : selected.Id);
+            else SetRecordingChoices("");
+            if (!showingLibrary) return;
+            pendingLibraryRefresh = true;
+            RefreshLibraryWhenReady();
+        }
+
+        private async void RefreshLibraryWhenReady()
+        {
+            if (recordingBusy || !pendingLibraryRefresh) return;
+            pendingLibraryRefresh = false;
+            await OpenAllRecordings();
+        }
+
+        private async void ChangeRecordingScope()
+        {
+            if (!scopeReady || changingPicker || recordingBusy) return;
+            await LoadRecordingScope();
+        }
+
+        private async Task LoadRecordingScope()
+        {
+            var outing = recordingPicker.SelectedItem as AtlasOuting;
+            if (outing == null) { await OpenAllRecordings(); return; }
+            atlas.SelectRecording(outing);
+            switchMap(false);
+            await OpenRecordingFile(atlas.OriginalPath(outing), outing.Name);
+        }
+
+        private void ToggleMap()
+        {
+            if (atlasVisible && showingLibrary && atlas.Recordings.Count != 0)
+            {
+                recordingPicker.SelectedIndex = 1;
+                return;
+            }
+            switchMap(!atlasVisible);
+        }
+
+        private async Task OpenAllRecordings()
+        {
+            showingLibrary = true;
+            atlas.SelectRecording(null);
+            switchMap(true);
+            var originals = atlas.Recordings.Select(atlas.OriginalPath).ToArray();
+            uint gap = gpsGapMs;
+            int unavailable = 0;
+            SetRecordingBusy(true);
+            try
+            {
+                var combined = await Task.Run(() => Survey.LibrarySummary(LoadRecordings(originals, gap, () => ++unavailable)));
+                await DisplayRecording(combined, String.Format("{0}  ·  {1:N0} recordings{2}", AllRecordings,
+                    originals.Length - unavailable, unavailable == 0 ? "" : "  ·  " + unavailable + " unavailable"), true, true);
+            }
+            finally { SetRecordingBusy(false); }
+        }
+
+        private static IEnumerable<Survey> LoadRecordings(IEnumerable<string> paths, uint gap, Action skipped)
+        {
+            foreach (string path in paths)
+            {
+                Survey data;
+                try { data = Survey.LoadFile(path).WithGpsInterpolation(gap); }
+                catch (Exception error)
+                {
+                    if (!(error is IOException || error is UnauthorizedAccessException || error is InvalidDataException)) throw;
+                    skipped();
+                    continue;
+                }
+                yield return data;
+            }
         }
 
         private async void OpenRecording()
@@ -426,6 +520,9 @@ namespace SignalRoute
 
         private async void InspectArchived(string path, string name)
         {
+            var outing = atlas.Recordings.FirstOrDefault(item => String.Equals(atlas.OriginalPath(item), path,
+                StringComparison.OrdinalIgnoreCase));
+            if (outing != null) SetRecordingChoices(outing.Id);
             switchMap(false);
             await OpenRecordingFile(path, name);
         }
@@ -441,8 +538,17 @@ namespace SignalRoute
             try
             {
                 var data = await Task.Run(() => Survey.LoadFile(path));
+                showingLibrary = false;
+                if (archivedName == null)
+                {
+                    await atlas.AddRecording(path);
+                    string outingId = await atlas.SourceOuting(path);
+                    SetRecordingChoices(outingId ?? "");
+                }
+                var outing = recordingPicker.SelectedItem as AtlasOuting;
+                if (outing != null) atlas.SelectRecording(outing);
+                switchMap(false);
                 await DisplayRecording(data, archivedName ?? Path.GetFileName(path), true);
-                if (archivedName == null) await atlas.AddRecording(path);
             }
             catch (Exception ex)
             {
@@ -455,6 +561,8 @@ namespace SignalRoute
 
         internal async void LoadDemo()
         {
+            showingLibrary = false;
+            SetRecordingChoices("");
             switchMap(false);
             SetRecordingBusy(true);
             try
@@ -466,24 +574,24 @@ namespace SignalRoute
             finally { SetRecordingBusy(false); }
         }
 
-        private async Task DisplayRecording(Survey source, string name, bool fit)
+        private async Task DisplayRecording(Survey source, string name, bool fit, bool library = false)
         {
             uint gap = gpsGapMs;
             var prepared = await Task.Run(() =>
             {
-                var data = source.WithGpsInterpolation(gap);
+                var data = library ? source : source.WithGpsInterpolation(gap);
                 var all = data.Networks.Values.OrderByDescending(net => net.Best.Rssi).ThenBy(net => net.Id).ToArray();
                 var located = all.Where(net => net.BestMappedSample != null)
                                  .OrderByDescending(net => net.BestMappedSample.Readings[net.Key].Rssi)
                                  .ThenBy(net => net.Id).ToArray();
                 return Tuple.Create(data, all, located);
             });
-            sourceSurvey = source;
+            sourceSurvey = library ? null : source;
             survey = prepared.Item1;
             allNetworks = prepared.Item2;
             locatedNetworks = prepared.Item3;
             recordingName = name;
-            map.SetSurvey(survey, fit);
+            map.SetSurvey(library ? null : survey, fit);
             search.IsEnabled = survey.Networks.Count > 0;
             if (fit)
             {
@@ -492,6 +600,13 @@ namespace SignalRoute
             }
             FilterNetworks();
             UpdateHeatLegend();
+            if (library)
+            {
+                mapMissing.Visibility = saveMapped.Visibility = Visibility.Collapsed;
+                fileStatus.Text = name;
+                fileStatus.ToolTip = name;
+                return;
+            }
             long food = survey.Networks.Values.Count(network => network.Radio == RadioType.Wifi ||
                                                                network.Radio == RadioType.Bluetooth) / WaddleDuck.DetectionsPerFood;
             if (fit) duck.SetFood(food);
@@ -517,9 +632,12 @@ namespace SignalRoute
 
         private void SetRecordingBusy(bool busy)
         {
+            recordingBusy = busy;
+            recordingPicker.IsEnabled = !busy && scopeReady;
             openButton.IsEnabled = demoButton.IsEnabled = importButton.IsEnabled = !busy;
             mapMissing.IsEnabled = saveMapped.IsEnabled = applyGap.IsEnabled = gpsGap.IsEnabled = !busy;
-            removeUnlocated.IsEnabled = !busy && survey != null && survey.UnlocatedObservations > 0;
+            removeUnlocated.IsEnabled = !busy && !showingLibrary && survey != null && survey.UnlocatedObservations > 0;
+            if (!busy) RefreshLibraryWhenReady();
         }
 
         private async void ApplyGpsGap()
@@ -534,6 +652,7 @@ namespace SignalRoute
             }
             if (gpsGapMs == seconds * 1000) return;
             gpsGapMs = seconds * 1000;
+            if (showingLibrary) { await OpenAllRecordings(); return; }
             if (sourceSurvey == null) return;
             SetRecordingBusy(true);
             try { await DisplayRecording(sourceSurvey, recordingName, false); }
@@ -639,7 +758,7 @@ namespace SignalRoute
             var last = networks.SelectedItem as DiscoveryRow;
             var rows = entries.Select(network => new DiscoveryRow(network, onlyLocated)).ToList();
             networks.ItemsSource = rows;
-            networks.SelectedItem = last == null ? null : rows.FirstOrDefault(row => row.Network.Key == last.Network.Key);
+            networks.SelectedItem = last == null ? null : rows.FirstOrDefault(row => ReferenceEquals(row.Network, last.Network));
             if (networks.SelectedItem == null) ShowNetwork();
             listStatus.Text = entries.Count == 0 ? "No matching discoveries" : "Sorted by signal strength";
             UpdateSummary(candidates, entries, onlyLocated, radio);
@@ -670,7 +789,9 @@ namespace SignalRoute
                 for (int c = 0; c < summary.GetLength(1); ++c)
                     summary[r, c].Text = counts[r, c].ToString("N0");
             networkValue.Text = counts[0, 0].ToString("N0");
-            sampleValue.Text = survey.MappedScans(radio).ToString("N0");
+            int savedScans = survey.SavedScans(radio), mappedScans = survey.SavedScans(radio, true);
+            sampleValue.Text = savedScans.ToString("N0");
+            sampleValue.ToolTip = String.Format("{0:N0} mapped · {1:N0} without coordinates", mappedScans, savedScans - mappedScans);
             int located = candidates.Count(network => network.Quality != GpsQuality.Unlocated);
             coverage.Text = candidates.Count == 0 ? "GPS coverage —" :
                 (located / (double)candidates.Count).ToString("P0") + " GPS coverage";
@@ -711,7 +832,7 @@ namespace SignalRoute
         {
             var item = networks.SelectedItem as DiscoveryRow;
             var network = item == null ? null : item.Network;
-            map.SelectNetwork(network);
+            map.SelectNetwork(showingLibrary ? null : network);
             if (network == null) { ShowSample(null); return; }
             var sample = network.BestMappedSample ?? network.BestSample;
             Reading reading = sample.Readings[network.Key];

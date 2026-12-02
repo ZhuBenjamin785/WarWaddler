@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.Threading;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -6,6 +8,13 @@ using System.Windows.Media.Imaging;
 namespace SignalRoute
 {
     internal enum HeatmapMode { Off, Strength, DetectionCount }
+
+    internal struct HeatPoint
+    {
+        internal readonly Point Position;
+        internal readonly int Strength;
+        internal HeatPoint(Point position, int strength) { Position = position; Strength = strength; }
+    }
 
     internal static class SignalHeatmap
     {
@@ -33,20 +42,27 @@ namespace SignalRoute
         public static BitmapSource Render(Survey survey, Network network, RadioType radio, HeatmapMode mode,
                                           Func<Sample, Point> project, Size viewport)
         {
-            int width = (int)Math.Ceiling(viewport.Width / PixelSize);
-            int height = (int)Math.Ceiling(viewport.Height / PixelSize);
-            if (width <= 0 || height <= 0) return null;
             int peak = survey.PeakDetections(radio);
             if (mode == HeatmapMode.Off || peak == 0) return null;
-            int stride = width + 2 * Radius;
-            var cells = new byte[stride * (height + 2 * Radius)];
+            return Render(OutingPoints(survey, network, radio, mode, project, peak), viewport);
+        }
+
+        internal static int RssiStrength(int rssi)
+        {
+            return 1 + Math.Min(Strongest - Weakest, Math.Max(0, rssi - Weakest));
+        }
+
+        internal static int CountStrength(long count, long reference)
+        {
+            return count == 0 ? 0 : 1 + (int)((Strongest - Weakest) *
+                Math.Log(Math.Min(count, reference)) / Math.Log(reference));
+        }
+
+        private static IEnumerable<HeatPoint> OutingPoints(Survey survey, Network network, RadioType radio,
+            HeatmapMode mode, Func<Sample, Point> project, int peak)
+        {
             foreach (Sample sample in survey.SignalLocations)
             {
-                Point point = project(sample);
-                if (point.X < -Radius * PixelSize || point.Y < -Radius * PixelSize ||
-                    point.X >= (width + Radius) * PixelSize || point.Y >= (height + Radius) * PixelSize)
-                    continue;
-
                 int strength;
                 if (mode == HeatmapMode.DetectionCount)
                 {
@@ -60,8 +76,27 @@ namespace SignalRoute
                     int rssi = network == null ? sample.Strongest(radio) :
                                sample.Readings.TryGetValue(network.Key, out match) ? match.Rssi : Int32.MinValue;
                     if (rssi == Int32.MinValue) continue;
-                    strength = 1 + Math.Min(Strongest - Weakest, Math.Max(0, rssi - Weakest));
+                    strength = RssiStrength(rssi);
                 }
+                yield return new HeatPoint(project(sample), strength);
+            }
+        }
+
+        internal static BitmapSource Render(IEnumerable<HeatPoint> points, Size viewport,
+            CancellationToken token = default(CancellationToken))
+        {
+            int width = (int)Math.Ceiling(viewport.Width / PixelSize);
+            int height = (int)Math.Ceiling(viewport.Height / PixelSize);
+            if (width <= 0 || height <= 0) return null;
+            int stride = width + 2 * Radius;
+            var cells = new byte[stride * (height + 2 * Radius)];
+            foreach (var sample in points)
+            {
+                Point point = sample.Position;
+                int strength = sample.Strength;
+                if (strength == 0 || point.X < -Radius * PixelSize || point.Y < -Radius * PixelSize ||
+                    point.X >= (width + Radius) * PixelSize || point.Y >= (height + Radius) * PixelSize)
+                    continue;
 
                 int x = (int)Math.Floor(point.X / PixelSize) + Radius;
                 int y = (int)Math.Floor(point.Y / PixelSize) + Radius;
@@ -73,6 +108,7 @@ namespace SignalRoute
             var pixels = new byte[4 * scores.Length];
             for (int cellY = 0; cellY < height + 2 * Radius; ++cellY)
             {
+                token.ThrowIfCancellationRequested();
                 for (int cellX = 0; cellX < stride; ++cellX)
                 {
                     int strength = cells[cellY * stride + cellX];

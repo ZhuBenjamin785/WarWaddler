@@ -10,7 +10,7 @@ New-Item -ItemType Directory -Path $work | Out-Null
 try {
     $runner = Join-Path $work 'AtlasTests.exe'
     $files = Get-ChildItem -LiteralPath $windows -Filter '*.cs' | ForEach-Object FullName
-    & (Join-Path $framework 'csc.exe') /nologo /codepage:65001 /optimize+ /target:exe /main:SignalRoute.AtlasTests "/out:$runner" @references @files (Join-Path $PSScriptRoot 'AtlasTests.cs') (Join-Path $PSScriptRoot 'AtlasRouteTests.cs')
+    & (Join-Path $framework 'csc.exe') /nologo /codepage:65001 /optimize+ /target:exe /main:SignalRoute.AtlasTests "/out:$runner" @references @files (Join-Path $PSScriptRoot 'AtlasTests.cs') (Join-Path $PSScriptRoot 'AtlasRouteTests.cs') (Join-Path $PSScriptRoot 'AtlasScanTests.cs')
     if ($LASTEXITCODE -ne 0) { throw 'Atlas test compilation failed.' }
     & $runner $work
     if ($LASTEXITCODE -ne 0) { throw 'Atlas tests failed.' }

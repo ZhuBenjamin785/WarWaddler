@@ -91,7 +91,7 @@ namespace SignalRoute
                     "modified INTEGER NOT NULL,id TEXT NOT NULL);" +
                     "CREATE TABLE IF NOT EXISTS cells(scope TEXT NOT NULL,level INTEGER NOT NULL,y INTEGER NOT NULL,x INTEGER NOT NULL," +
                     String.Join(",", Columns.Split(',').Select(column => column + " INTEGER NOT NULL")) +
-                    ",PRIMARY KEY(scope,level,y,x)) WITHOUT ROWID;" + RouteSchema + LifetimeSchema);
+                    ",PRIMARY KEY(scope,level,y,x)) WITHOUT ROWID;" + RouteSchema + LifetimeSchema + ScanSchema);
             }
         }
 
@@ -120,13 +120,7 @@ namespace SignalRoute
 
                 var finest = new Dictionary<AtlasCell, AtlasEvidence>();
                 var exposures = new Dictionary<ulong, Scan>();
-                Survey survey;
-                using (var input = new RecordingReader(temporary, line => ReadExposure(line, exposures)))
-                {
-                    if (!Survey.IsRecordingHeader(input.PeekHeader()))
-                        throw new InvalidDataException("Atlas requires a WarWaddler recording CSV.");
-                    survey = Survey.Load(input, token);
-                }
+                Survey survey = ReadOriginal(temporary, exposures, token);
                 long recorded = survey.StartUtc.HasValue ? Math.Max(0, survey.StartUtc.Value.ToUnixTimeSeconds()) : 0;
                 if (recorded > DateTimeOffset.UtcNow.AddDays(1).ToUnixTimeSeconds()) recorded = 0;
                 var verifiedTimes = new HashSet<uint>();
@@ -174,6 +168,7 @@ namespace SignalRoute
                             Index(db, id, finest, token);
                             SaveRoutes(db, id, () => AtlasRoute.Read(survey, token), token);
                             SaveLifetime(db, id, survey);
+                            SaveScanSpots(db, id, survey, exposures, token);
                             using (var insert = db.Prepare("INSERT INTO outings VALUES(?,?,?,?)"))
                             {
                                 insert.Set(1, id); insert.Set(2, info.Name); insert.Set(3, recorded);
@@ -246,6 +241,7 @@ namespace SignalRoute
             internal int Hits;
             internal uint Elapsed;
             internal AtlasCell Cell;
+            internal Coordinates Position;
         }
 
         private static void ReadExposure(string line, Dictionary<ulong, Scan> scans)
@@ -263,7 +259,8 @@ namespace SignalRoute
                 !Int32.TryParse(fields[4], NumberStyles.None, CultureInfo.InvariantCulture, out hits) ||
                 hits < 0 || hits > (wifi ? 256 : 128)) return;
             ulong key = ((ulong)elapsed << 1) | (wifi ? 1UL : 0UL);
-            if (!scans.ContainsKey(key)) scans.Add(key, new Scan { Wifi = wifi, Hits = hits, Elapsed = elapsed, Cell = cell });
+            if (!scans.ContainsKey(key)) scans.Add(key, new Scan { Wifi = wifi, Hits = hits, Elapsed = elapsed,
+                Cell = cell, Position = point });
         }
 
         private static void Index(AtlasSqlite db, string id, Dictionary<AtlasCell, AtlasEvidence> cells,
@@ -324,6 +321,16 @@ namespace SignalRoute
                 WifiScans = row.Number(offset + 8), WifiHits = row.Number(offset + 9), WifiSquares = row.Number(offset + 10),
                 BleScans = row.Number(offset + 11), BleHits = row.Number(offset + 12), BleSquares = row.Number(offset + 13)
             };
+        }
+
+        internal string SourceOuting(string path)
+        {
+            using (var db = Open())
+            using (var get = db.Prepare("SELECT id FROM sources WHERE path=?"))
+            {
+                get.Set(1, Path.GetFullPath(path));
+                return get.Read() ? get.Text(0) : null;
+            }
         }
 
         internal List<AtlasOuting> Outings()
@@ -388,6 +395,16 @@ namespace SignalRoute
                         query.Reset();
                     }
             return result;
+        }
+
+        private static Survey ReadOriginal(string path, Dictionary<ulong, Scan> exposures, CancellationToken token)
+        {
+            using (var input = new RecordingReader(path, line => ReadExposure(line, exposures)))
+            {
+                if (!Survey.IsRecordingHeader(input.PeekHeader()))
+                    throw new InvalidDataException("Atlas requires a WarWaddler recording CSV.");
+                return Survey.Load(input, token);
+            }
         }
 
         // Keep metadata parsing local to Atlas. The normal outing parser remains unchanged.

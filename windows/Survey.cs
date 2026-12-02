@@ -68,6 +68,10 @@ namespace SignalRoute
         private bool hasDeviceTrack, useDeviceTrack;
         private ulong? recordedDistanceMm;
         private readonly int[] mappedScansByRadio = new int[4];
+        private readonly int[] savedScansByRadio = new int[4];
+        private readonly int[] savedMappedByRadio = new int[4];
+        private readonly Dictionary<SampleKey, int> documentedScans = new Dictionary<SampleKey, int>();
+        private int extraScans;
         public int IgnoredRows;
         public int InvalidGpsRows;
         public long UnlocatedObservations { get; private set; }
@@ -85,6 +89,34 @@ namespace SignalRoute
 
         public IEnumerable<Sample> SignalLocations { get { return signalLocations.Values; } }
         public int PeakDetections(RadioType radio) { return peaks[(int)radio]; }
+        public int SavedScans(RadioType radio, bool mappedOnly = false)
+        {
+            if (radio == RadioType.All) return (mappedOnly ? MappedReadingScans : ReadingScans) + extraScans;
+            return (mappedOnly ? savedMappedByRadio : savedScansByRadio)[(int)radio];
+        }
+
+        internal static Survey LibrarySummary(IEnumerable<Survey> recordings)
+        {
+            var library = new Survey();
+            int recording = 0;
+            foreach (var outing in recordings)
+            {
+                string prefix = (++recording).ToString(CultureInfo.InvariantCulture) + "/";
+                foreach (var signal in outing.Networks) library.Networks.Add(prefix + signal.Key, signal.Value);
+                library.ReadingScans += outing.ReadingScans;
+                library.MappedReadingScans += outing.MappedReadingScans;
+                library.UnlocatedObservations += outing.UnlocatedObservations;
+                library.extraScans += outing.extraScans;
+                for (int radio = 1; radio < library.mappedScansByRadio.Length; ++radio)
+                {
+                    library.mappedScansByRadio[radio] += outing.mappedScansByRadio[radio];
+                    library.savedScansByRadio[radio] += outing.savedScansByRadio[radio];
+                    library.savedMappedByRadio[radio] += outing.savedMappedByRadio[radio];
+                }
+            }
+            return library;
+        }
+
         public int MappedScans(RadioType radio)
         {
             return radio == RadioType.All ? MappedReadingScans : mappedScansByRadio[(int)radio];
@@ -185,7 +217,11 @@ namespace SignalRoute
                     else ++survey.IgnoredRows;
                     continue;
                 }
-                if (line.StartsWith(AtlasScanTag, StringComparison.Ordinal)) continue;
+                if (line.StartsWith(AtlasScanTag, StringComparison.Ordinal))
+                {
+                    survey.ReadSavedScan(line.Substring(AtlasScanTag.Length));
+                    continue;
+                }
                 if (line == RouteTag) { survey.hasDeviceTrack = true; continue; }
                 if (line.StartsWith(RouteBreakTag, StringComparison.Ordinal))
                 {
@@ -291,6 +327,23 @@ namespace SignalRoute
             return survey;
         }
 
+        private void ReadSavedScan(string fields)
+        {
+            var parts = fields.Split(',');
+            uint elapsed, hits;
+            Coordinates position;
+            if (parts.Length != 5 || (parts[3] != "wifi" && parts[3] != "ble") ||
+                !UInt32.TryParse(parts[0], NumberStyles.None, CultureInfo.InvariantCulture, out elapsed) ||
+                !Coordinates.TryParse(parts[1], parts[2], out position) ||
+                !UInt32.TryParse(parts[4], NumberStyles.None, CultureInfo.InvariantCulture, out hits) ||
+                hits > (parts[3] == "wifi" ? 256 : 128)) return;
+            RadioType radio = parts[3] == "wifi" ? RadioType.Wifi : RadioType.Bluetooth;
+            var key = new SampleKey(elapsed, position, GpsQuality.Verified);
+            int mask;
+            documentedScans.TryGetValue(key, out mask);
+            documentedScans[key] = mask | (1 << (int)radio);
+        }
+
         public Survey WithLocations(Func<uint, Coordinates?> locate)
         {
             var result = new Survey
@@ -299,6 +352,7 @@ namespace SignalRoute
                 hasDeviceTrack = hasDeviceTrack, recordedDistanceMm = recordedDistanceMm, StartUtc = StartUtc
             };
             result.routeBreaks.UnionWith(routeBreaks);
+            foreach (var scan in documentedScans) result.documentedScans.Add(scan.Key, scan.Value);
             result.movementSummary.AddRange(movementSummary);
             bool changed = false;
             foreach (var sample in Samples)
@@ -387,6 +441,7 @@ namespace SignalRoute
 
         private void Index()
         {
+            var documented = new Dictionary<SampleKey, int>(documentedScans);
             foreach (var sample in Samples)
             {
                 if (sample.Readings.Count > 0)
@@ -421,10 +476,30 @@ namespace SignalRoute
                          reading.Rssi > network.BestMappedSample.Readings[entry.Key].Rssi)))
                         network.BestMappedSample = sample;
                 }
-                if (sample.HasLocation)
-                    for (int radio = 1; radio < mappedScansByRadio.Length; ++radio)
-                        if ((radiosAtSample & (1 << radio)) != 0) ++mappedScansByRadio[radio];
+                int listed = 0;
+                if (sample.HasLocation && radiosAtSample != 0)
+                {
+                    var key = new SampleKey(sample.Elapsed, sample.Position, GpsQuality.Verified);
+                    if (documented.TryGetValue(key, out listed)) documented.Remove(key);
+                }
+                for (int radio = 1; radio < mappedScansByRadio.Length; ++radio)
+                {
+                    if (((radiosAtSample | listed) & (1 << radio)) != 0)
+                    {
+                        ++savedScansByRadio[radio];
+                        if (sample.HasLocation) ++savedMappedByRadio[radio];
+                    }
+                    if ((radiosAtSample & (1 << radio)) != 0 && sample.HasLocation) ++mappedScansByRadio[radio];
+                }
             }
+            extraScans = documented.Count;
+            foreach (int mask in documented.Values)
+                for (int radio = 1; radio < savedScansByRadio.Length; ++radio)
+                    if ((mask & (1 << radio)) != 0)
+                    {
+                        ++savedScansByRadio[radio];
+                        ++savedMappedByRadio[radio];
+                    }
 
             if (hasDeviceTrack)
                 RouteSamples.AddRange(MappedSamples.Where(sample => sample.ObservationCount == 0 && sample.Quality == GpsQuality.Verified));

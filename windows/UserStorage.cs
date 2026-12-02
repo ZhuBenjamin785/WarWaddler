@@ -127,6 +127,8 @@ namespace SignalRoute
         internal bool GpsOnly;
         internal bool StartInAtlas = true, AtlasBasemap = true, AtlasCells;
         internal AtlasMode AtlasLayer;
+        internal HeatmapMode AtlasHeatmap;
+        internal bool AtlasDots = true;
         internal AtlasPosition? AtlasViewport;
         internal bool AtlasBluetooth;
         internal uint InterpolationSeconds = Survey.DefaultInterpolationSeconds;
@@ -144,6 +146,10 @@ namespace SignalRoute
                 if (Boolean.TryParse((string)root.Attribute("atlasBasemap"), out flag)) result.AtlasBasemap = flag;
                 if (Boolean.TryParse((string)root.Attribute("atlasCells"), out flag)) result.AtlasCells = flag;
                 if (Boolean.TryParse((string)root.Attribute("atlasBluetooth"), out flag)) result.AtlasBluetooth = flag;
+                if (Boolean.TryParse((string)root.Attribute("atlasDots"), out flag)) result.AtlasDots = flag;
+                HeatmapMode heat;
+                if (Enum.TryParse((string)root.Attribute("atlasHeatmap"), out heat) && Enum.IsDefined(typeof(HeatmapMode), heat))
+                    result.AtlasHeatmap = heat;
                 AtlasMode mode;
                 if (Enum.TryParse((string)root.Attribute("atlasLayer"), out mode) && Enum.IsDefined(typeof(AtlasMode), mode))
                     result.AtlasLayer = mode;
@@ -182,7 +188,8 @@ namespace SignalRoute
                     new XAttribute("gpsGapSeconds", InterpolationSeconds),
                     new XAttribute("startInAtlas", StartInAtlas), new XAttribute("atlasBasemap", AtlasBasemap),
                     new XAttribute("atlasCells", AtlasCells), new XAttribute("atlasBluetooth", AtlasBluetooth),
-                    new XAttribute("atlasLayer", AtlasLayer), AtlasViewport.HasValue ?
+                    new XAttribute("atlasLayer", AtlasLayer), new XAttribute("atlasHeatmap", AtlasHeatmap),
+                    new XAttribute("atlasDots", AtlasDots), AtlasViewport.HasValue ?
                         new XElement("atlasViewport", new XAttribute("x", AtlasViewport.Value.X),
                             new XAttribute("y", AtlasViewport.Value.Y), new XAttribute("zoom", AtlasViewport.Value.Zoom)) : null)
                     .Save(temporary);

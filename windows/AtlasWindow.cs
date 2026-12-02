@@ -30,7 +30,11 @@ namespace SignalRoute
         };
         private readonly SurveyMap map = new SurveyMap();
         private readonly AtlasLayer layer;
-        private readonly ComboBox scopes, modes, radios, outings;
+        private readonly ComboBox scopes, modes, radios, outings, heatPicker;
+        private readonly CheckBox showScanDots;
+        private readonly StackPanel heatLegend;
+        private readonly TextBlock heatRange;
+        private RadioType observationRadio;
         private readonly ViewerSettings settings;
         private readonly Action<string, string> inspect;
         private readonly Action<AtlasLifetime> updateLifetime;
@@ -85,6 +89,21 @@ namespace SignalRoute
             menu.Items.Add(cells);
             menu.Items.Add(startup);
 
+            var observationControls = new WrapPanel { Margin = new Thickness(10, 0, 2, 0) };
+            DockPanel.SetDock(observationControls, Dock.Top);
+            root.Children.Add(observationControls);
+            heatPicker = Picker(observationControls, "Atlas observation heatmap", 155, "Heatmap off", "Signal strength", "Detection count");
+            heatPicker.SelectedIndex = (int)settings.AtlasHeatmap;
+            showScanDots = new CheckBox { Content = "Scan dots", IsChecked = settings.AtlasDots,
+                Foreground = CustardTheme.Ink, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(3, 0, 9, 5) };
+            observationControls.Children.Add(showScanDots);
+            heatLegend = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            heatLegend.Children.Add(new Border { Width = 54, Height = 5, Margin = new Thickness(4, 0, 6, 0),
+                CornerRadius = new CornerRadius(2), Background = SignalHeatmap.LegendBrush() });
+            heatRange = new TextBlock { Foreground = CustardTheme.Muted };
+            heatLegend.Children.Add(heatRange);
+            observationControls.Children.Add(heatLegend);
+
             var footer = new StackPanel { Margin = new Thickness(10, 4, 10, 3) };
             DockPanel.SetDock(footer, Dock.Bottom);
             root.Children.Add(footer);
@@ -121,6 +140,10 @@ namespace SignalRoute
             cells.Unchecked += (sender, args) => ChangeScope(null, null);
             scopes.SelectionChanged += ChangeScope; outings.SelectionChanged += ChangeScope;
             modes.SelectionChanged += ChangeScope; radios.SelectionChanged += ChangeScope;
+            heatPicker.SelectionChanged += ObservationControlsChanged;
+            showScanDots.Checked += ObservationControlsChanged;
+            showScanDots.Unchecked += ObservationControlsChanged;
+            UpdateHeatLegend();
             map.AtlasViewportChanged += ScheduleRefresh;
             map.SizeChanged += (sender, args) =>
             {
@@ -148,6 +171,21 @@ namespace SignalRoute
             refresh.Tick += (sender, args) => { refresh.Stop(); RefreshMap(); };
             Loaded += (sender, args) => Start();
             UpdateControls();
+        }
+
+        internal IReadOnlyList<AtlasOuting> Recordings { get { return library; } }
+        internal event Action LibraryChanged;
+        internal string OriginalPath(AtlasOuting outing) { return store.Original(outing); }
+
+        internal Task<string> SourceOuting(string path)
+        {
+            return store == null ? Task.FromResult<string>(null) : Task.Run(() => store.SourceOuting(path), lifetime.Token);
+        }
+
+        internal void SelectRecording(AtlasOuting outing)
+        {
+            if (outing != null) outings.SelectedItem = library.FirstOrDefault(item => item.Id == outing.Id);
+            scopes.SelectedIndex = outing == null ? 0 : 1;
         }
 
         internal Task Start() { return ready ?? (ready = Initialize()); }
@@ -190,6 +228,29 @@ namespace SignalRoute
         internal void FitView()
         {
             if (store != null && library.Count != 0) Navigate(FitAtlas);
+        }
+
+        internal void SetObservationRadio(RadioType radio)
+        {
+            if (radio == observationRadio) return;
+            observationRadio = radio;
+            ScheduleRefresh();
+        }
+
+        private void ObservationControlsChanged(object sender, RoutedEventArgs args)
+        {
+            settings.AtlasHeatmap = (HeatmapMode)heatPicker.SelectedIndex;
+            settings.AtlasDots = showScanDots.IsChecked == true;
+            UpdateHeatLegend();
+            ScheduleRefresh();
+        }
+
+        private void UpdateHeatLegend()
+        {
+            heatLegend.Visibility = settings.AtlasHeatmap == HeatmapMode.Off ? Visibility.Collapsed : Visibility.Visible;
+            heatRange.Text = settings.AtlasHeatmap == HeatmapMode.Strength ? "−100 to −40 dBm" : "1 to 256+ observations";
+            heatLegend.ToolTip = settings.AtlasHeatmap == HeatmapMode.Strength ?
+                "Strongest recorded RSSI near each spot." : "Recorded observations in each map bin. Zoom in to see smaller groups.";
         }
 
         private void Navigate(Action action)
@@ -266,6 +327,7 @@ namespace SignalRoute
                 (library.FirstOrDefault(item => item.Id == selected.Id) ?? library.FirstOrDefault());
             rebuilding = false;
             ChangeScope(null, null);
+            if (LibraryChanged != null) LibraryChanged();
         }
 
         private async void ImportFiles()
@@ -398,14 +460,20 @@ namespace SignalRoute
             bool fresh = Mode == AtlasMode.NewTerritory, useCells = cells.IsChecked == true;
             string viewScope = Scope(fresh);
             bool readSummary = summaryScope != scope;
+            HeatmapMode heatMode = settings.AtlasHeatmap;
+            bool dots = settings.AtlasDots;
+            RadioType radio = observationRadio;
             try
             {
                 var data = await Task.Run(() => Tuple.Create(store.Query(viewScope, viewport, pending.Token),
                     readSummary ? store.Summary(scope) : default(AtlasEvidence),
-                    useCells ? null : store.Routes(viewScope, fresh, viewport, pending.Token)), pending.Token);
+                    useCells ? null : store.Routes(viewScope, fresh, viewport, pending.Token),
+                    dots || heatMode != HeatmapMode.Off ?
+                        new AtlasScanOverlay(store.ScanSpots(scope, viewport, pending.Token), viewport, heatMode, radio, dots, pending.Token) : null),
+                    pending.Token);
                 if (pending.IsCancellationRequested) return;
                 if (readSummary) { aggregate = data.Item2; summaryScope = scope; }
-                layer.SetView(data.Item1, Mode, radios.SelectedIndex != 1, data.Item3, useCells);
+                layer.SetView(data.Item1, Mode, radios.SelectedIndex != 1, data.Item3, useCells, data.Item4);
                 int missing = scope.Length == 0 ? library.Count(item => item.Exposure == 0) :
                     library.Count(item => item.Id == scope && item.Exposure == 0);
                 summary.Text = String.Format("{0:N0} outings · {1:N2} km² sampled · {2:N0} mapped CSV observations · " +
@@ -424,11 +492,20 @@ namespace SignalRoute
 
         private void DescribePoint(Point? point)
         {
+            AtlasScanSpot spot;
+            if (point.HasValue && layer.TryAtScan(point.Value, out spot))
+            {
+                long count = spot.Count(observationRadio);
+                details.Text = String.Format("{0:N0} scan positions · {1:N0} recorded observations · {2}",
+                    spot.Verified + spot.Estimated, count, spot.Verified != 0 ? "GPS verified" : "GPS estimated");
+                if (count > 0) details.Text += String.Format(" · strongest {0} dBm", spot.Strongest(observationRadio));
+                return;
+            }
             AtlasEvidence value;
             if (!point.HasValue || !layer.TryAt(point.Value, out value))
             {
                 details.Text = cells.IsChecked == true ? "Hover over a cell for its evidence. Locations represent the receiver." :
-                    "Hover over a route for local evidence. Locations represent the receiver.";
+                    "Hover over a scan dot or route for local evidence. Locations represent the receiver.";
                 return;
             }
             string date = value.Recent > 0 ? DateTimeOffset.FromUnixTimeSeconds(value.Recent).ToLocalTime().ToString("yyyy-MM-dd") : "unknown";

@@ -22,7 +22,8 @@ namespace SignalRoute
             var pending = new List<string>();
             using (var db = Open())
             using (var query = db.Prepare("SELECT o.id FROM outings o LEFT JOIN route_indexed r ON o.id=r.outing " +
-                "LEFT JOIN outing_signal_totals t ON o.id=t.outing WHERE r.outing IS NULL OR t.outing IS NULL ORDER BY o.rowid"))
+                "LEFT JOIN outing_signal_totals t ON o.id=t.outing LEFT JOIN scan_indexed s ON o.id=s.outing " +
+                "WHERE r.outing IS NULL OR t.outing IS NULL OR s.outing IS NULL ORDER BY o.rowid"))
                 while (query.Read()) pending.Add(query.Text(0));
             int unavailable = 0;
             for (int i = 0; i < pending.Count; ++i)
@@ -31,20 +32,19 @@ namespace SignalRoute
                 string id = pending[i], file = ArchivePath(id);
                 try
                 {
-                    using (var reader = File.OpenText(file))
+                    var exposures = new Dictionary<ulong, Scan>();
+                    var survey = ReadOriginal(file, exposures, token);
+                    using (var db = Open())
                     {
-                        var survey = Survey.Load(reader, token);
-                        using (var db = Open())
+                        db.Execute("BEGIN IMMEDIATE");
+                        try
                         {
-                            db.Execute("BEGIN IMMEDIATE");
-                            try
-                            {
-                                SaveRoutes(db, id, () => AtlasRoute.Read(survey, token), token);
-                                SaveLifetime(db, id, survey);
-                                db.Execute("COMMIT");
-                            }
-                            catch { db.Execute("ROLLBACK"); throw; }
+                            SaveRoutes(db, id, () => AtlasRoute.Read(survey, token), token);
+                            SaveLifetime(db, id, survey);
+                            SaveScanSpots(db, id, survey, exposures, token);
+                            db.Execute("COMMIT");
                         }
+                        catch { db.Execute("ROLLBACK"); throw; }
                     }
                 }
                 catch (FileNotFoundException) { ++unavailable; }

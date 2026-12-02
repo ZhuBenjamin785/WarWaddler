@@ -12,6 +12,7 @@ namespace SignalRoute
         private readonly Dictionary<Brush, Pen> pens = new Dictionary<Brush, Pen>();
         private AtlasView view;
         private IList<AtlasStroke> routes;
+        private AtlasScanOverlay scans;
         private AtlasLineDisplay display;
         private bool showCells;
         private AtlasMode mode;
@@ -20,10 +21,10 @@ namespace SignalRoute
         internal AtlasLayer(SurveyMap map) { this.map = map; IsHitTestVisible = false; ClipToBounds = true; }
 
         internal void SetView(AtlasView view, AtlasMode mode, bool wifi,
-            IList<AtlasStroke> routes = null, bool cells = false)
+            IList<AtlasStroke> routes = null, bool cells = false, AtlasScanOverlay scans = null)
         {
             this.view = view; this.mode = mode; this.wifi = wifi;
-            this.routes = routes; showCells = cells;
+            this.routes = routes; showCells = cells; this.scans = scans;
             display = null;
             InvalidateVisual();
         }
@@ -42,8 +43,22 @@ namespace SignalRoute
         protected override void OnRender(DrawingContext dc)
         {
             if (view == null) return;
+            AtlasViewport viewport = map.CaptureAtlasView();
+            if (scans != null) scans.DrawHeat(dc, viewport);
             long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-            if (!showCells) { RenderRoutes(dc, now); return; }
+            if (!showCells) RenderRoutes(dc, now);
+            else RenderCells(dc, now);
+            if (scans != null) scans.DrawDots(dc, viewport);
+        }
+
+        internal bool TryAtScan(Point point, out AtlasScanSpot spot)
+        {
+            spot = default(AtlasScanSpot);
+            return scans != null && scans.TryAt(point, map.CaptureAtlasView(), out spot);
+        }
+
+        private void RenderCells(DrawingContext dc, long now)
+        {
             foreach (var cell in view.Cells)
             {
                 if (mode == AtlasMode.NewTerritory && cell.Value.New == 0) continue;

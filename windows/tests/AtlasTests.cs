@@ -55,8 +55,11 @@ namespace SignalRoute
                 TestDateLine(root, store);
                 AtlasRouteTests.Run(root, Check);
                 TestLifetime(root);
+                TestRecordingScope();
+                AtlasScanTests.Run(root, Check);
                 TestLarge(root, store);
                 AtlasRouteTests.Benchmark(store, Check);
+                AtlasScanTests.Benchmark(store, Check);
                 TestPreferences(root);
                 var reopened = new AtlasStore(database);
                 Check(reopened.Summary("").Visits == store.Summary("").Visits, "Atlas survives reopening independently of map caching");
@@ -218,6 +221,26 @@ namespace SignalRoute
                 "physical cell area is consistent at the equator and 75 degrees north");
         }
 
+        private static void TestRecordingScope()
+        {
+            var a = Survey.Load(new StringReader(Survey.Header +
+                "\n1000,4,5,0000000000000001,6,-45,wifi\n" +
+                "# atlas_scan_v1=1000,4,5,wifi,1\n" +
+                "# atlas_scan_v1=1100,4,5,ble,0\n" +
+                "2000,,,0000000000000002,,-60,ble\n"));
+            var b = Survey.Load(new StringReader(Survey.Header +
+                "\n1000,4,5,0000000000000001,6,-48,wifi\n" +
+                "3000,,,0000000000000003,6,-60,wifi\n"));
+            var combined = Survey.LibrarySummary(new[] { a.WithGpsInterpolation(15000), b.WithGpsInterpolation(15000) });
+            Check(a.SavedScans(RadioType.All) == 3 && a.SavedScans(RadioType.All, true) == 2 &&
+                a.SavedScans(RadioType.Bluetooth) == 2 && a.Networks.Count == 2,
+                "scan totals include unlocated and evidence-only scans without counting documented observations twice");
+            Check(combined.SavedScans(RadioType.All) == 5 && combined.SavedScans(RadioType.All, true) == 3 &&
+                combined.SavedScans(RadioType.Wifi) == 3 && combined.Networks.Count == 4 &&
+                combined.Samples.Count == 0 && combined.UnlocatedObservations == 2,
+                "the all-recordings view adds independent scan groups without merging identifiers or routes");
+        }
+
         private static void TestLifetime(string root)
         {
             string directory = Path.Combine(root, "lifetime");
@@ -261,11 +284,14 @@ namespace SignalRoute
             settings.AtlasLayer = AtlasMode.Recency;
             settings.AtlasViewport = new AtlasPosition(.345345, .651234, 12.5);
             settings.AtlasBasemap = false;
+            settings.AtlasHeatmap = HeatmapMode.DetectionCount;
+            settings.AtlasDots = false;
             settings.Save();
             settings = ViewerSettings.Load();
             var restored = settings.AtlasViewport.Value;
             Check(!settings.StartInAtlas && settings.AtlasLayer == AtlasMode.Recency && !settings.AtlasBasemap &&
-                restored.X == .345345 && restored.Y == .651234 && restored.Zoom == 12.5,
+                restored.X == .345345 && restored.Y == .651234 && restored.Zoom == 12.5 &&
+                settings.AtlasHeatmap == HeatmapMode.DetectionCount && !settings.AtlasDots,
                 "default map, route layer, basemap, zoom and center persist in the existing settings");
             File.WriteAllText(Path.Combine(profile, "Settings.xml"), "<viewer basemap='false' />");
             Check(ViewerSettings.Load().StartInAtlas && !ViewerSettings.Load().AtlasViewport.HasValue,
