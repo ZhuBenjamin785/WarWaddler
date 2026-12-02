@@ -53,7 +53,10 @@ namespace SignalRoute
 
                 TestView(root, store);
                 TestDateLine(root, store);
+                AtlasRouteTests.Run(root, Check);
                 TestLarge(root, store);
+                AtlasRouteTests.Benchmark(store, Check);
+                TestPreferences(root);
                 var reopened = new AtlasStore(database);
                 Check(reopened.Summary("").Visits == store.Summary("").Visits, "Atlas survives reopening independently of map caching");
                 Console.WriteLine("Passed {0} Atlas checks.", passed);
@@ -131,7 +134,7 @@ namespace SignalRoute
                 Check(tiles.Get(0, 0, 0) != null, "existing on-disk raster tile works with network disabled");
                 var world = store.Query("", map.CaptureAtlasView(), NoCancel);
                 var onlyCell = world.Cells.Single();
-                layer.SetView(world, AtlasMode.Coverage, true);
+                layer.SetView(world, AtlasMode.Coverage, true, cells: true);
                 map.SetStreets(true);
                 AtlasViewport worldViewport = map.CaptureAtlasView();
                 double lat = 42.0025 * Math.PI / 180, sin = Math.Sin(lat);
@@ -148,7 +151,15 @@ namespace SignalRoute
                 Check(!withTiles.SequenceEqual(withoutTiles),
                     "basemap can be toggled while preserving the same Atlas evidence");
                 layer.SetView(null, AtlasMode.Coverage, true);
-                Check(!withoutTiles.SequenceEqual(Pixel(map, layer, at)), "Atlas evidence visibly renders over plain grid");
+                byte[] plain = Pixel(map, layer, at);
+                Check(!withoutTiles.SequenceEqual(plain), "advanced Atlas cells render over the offline grid");
+                layer.SetView(world, AtlasMode.Coverage, true,
+                    new[] { new AtlasStroke(new Point(x - .015, y), new Point(x + .015, y)) });
+                var offLine = new Point(at.X, at.Y + 4);
+                byte[] onRoute = Pixel(map, layer, at), offRoute = Pixel(map, layer, offLine);
+                layer.SetView(null, AtlasMode.Coverage, true);
+                Check(!plain.SequenceEqual(onRoute) && Pixel(map, layer, offLine).SequenceEqual(offRoute),
+                    "default overlay renders a rounded route stroke without filling its cell");
 
                 map.FitAtlas(store.Extent("").Value);
                 var zoom = store.Query("", map.CaptureAtlasView(), NoCancel);
@@ -204,6 +215,27 @@ namespace SignalRoute
             Check(Math.Abs(area(equator) - area(high)) < 1e-9 &&
                 Math.Abs(area(high) - AtlasGeography.SquareKm(AtlasGeography.Finest)) < 1e-9,
                 "physical cell area is consistent at the equator and 75 degrees north");
+        }
+
+        private static void TestPreferences(string root)
+        {
+            string profile = Path.Combine(root, "preferences");
+            Environment.SetEnvironmentVariable("WARWADDLER_DATA_DIR", profile);
+            var settings = ViewerSettings.Load();
+            Check(settings.StartInAtlas && !settings.AtlasCells, "new profiles launch in Atlas with routes");
+            settings.StartInAtlas = false;
+            settings.AtlasLayer = AtlasMode.Recency;
+            settings.AtlasViewport = new AtlasPosition(.345345, .651234, 12.5);
+            settings.AtlasBasemap = false;
+            settings.Save();
+            settings = ViewerSettings.Load();
+            var restored = settings.AtlasViewport.Value;
+            Check(!settings.StartInAtlas && settings.AtlasLayer == AtlasMode.Recency && !settings.AtlasBasemap &&
+                restored.X == .345345 && restored.Y == .651234 && restored.Zoom == 12.5,
+                "default map, route layer, basemap, zoom and center persist in the existing settings");
+            File.WriteAllText(Path.Combine(profile, "Settings.xml"), "<viewer basemap='false' />");
+            Check(ViewerSettings.Load().StartInAtlas && !ViewerSettings.Load().AtlasViewport.HasValue,
+                "older viewer settings migrate to Atlas without losing existing settings");
         }
 
         private static void TestLarge(string root, AtlasStore store)

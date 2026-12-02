@@ -134,6 +134,15 @@ namespace SignalRoute
             RefreshView();
         }
 
+        internal void RestoreAtlasView(AtlasPosition position)
+        {
+            fitPending = false;
+            centerX = position.X;
+            centerY = position.Y;
+            zoom = position.Zoom;
+            RefreshView();
+        }
+
         internal AtlasViewport CaptureAtlasView()
         {
             return new AtlasViewport(centerX, centerY, Scale, ActualWidth, ActualHeight);
@@ -464,7 +473,7 @@ namespace SignalRoute
                              ActualHeight / 2 + (world.Y - centerY) * Scale);
         }
 
-        private static Point World(double lat, double lon)
+        internal static Point World(double lat, double lon)
         {
             double sine = Math.Sin(Clamp(lat, -85.05113, 85.05113) * Math.PI / 180);
             return new Point((lon + 180) / 360, 0.5 - Math.Log((1 + sine) / (1 - sine)) / (4 * Math.PI));

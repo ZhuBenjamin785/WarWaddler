@@ -66,10 +66,12 @@ namespace SignalRoute
             }
 
             internal void Set(int index, long value) { owner.Check(sqlite3_bind_int64(handle, index, value)); }
+            internal void Set(int index, double value) { owner.Check(sqlite3_bind_double(handle, index, value)); }
             internal void Set(int index, string value)
             {
                 owner.Check(sqlite3_bind_text(handle, index, Utf8(value), -1, new IntPtr(-1)));
             }
+            internal double Real(int index) { return sqlite3_column_double(handle, index); }
             internal long Number(int index) { return sqlite3_column_int64(handle, index); }
             internal string Text(int index) { return ReadUtf8(sqlite3_column_text(handle, index)); }
 
@@ -122,6 +124,10 @@ namespace SignalRoute
         private static extern int sqlite3_clear_bindings(IntPtr handle);
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
         private static extern int sqlite3_bind_int64(IntPtr handle, int index, long value);
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        private static extern int sqlite3_bind_double(IntPtr handle, int index, double value);
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        private static extern double sqlite3_column_double(IntPtr handle, int index);
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
         private static extern int sqlite3_bind_text(IntPtr handle, int index, byte[] value, int length, IntPtr destructor);
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]

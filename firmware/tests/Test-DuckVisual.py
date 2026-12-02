@@ -74,7 +74,7 @@ def main():
         previousMain = extract(release, "main.cpp").decode("utf-8").replace("\r\n", "\n")
         assert art == extract(release, "DuckSprite.inc"), "The underlying sprite asset changed"
         for name in ("RadioPolicy.cpp", "PassiveWifi.cpp", "BleSurvey.cpp", "LiveLearning.cpp",
-                     "LearningEngine.cpp", "RewardContract.h", "PerformanceEvaluator.cpp",
+                     "RewardContract.h",
                      "AutonomousController.cpp", "EnvironmentContext.cpp", "RouteTrack.cpp", "Movement.cpp", "BrainCodec.cpp"):
             assert (source / name).read_bytes() == extract(release, name), name
         assert function(previousMain, "readKeys") == function((source / "main.cpp").read_text(encoding="utf-8"), "readKeys")

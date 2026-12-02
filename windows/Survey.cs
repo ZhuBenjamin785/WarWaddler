@@ -453,7 +453,7 @@ namespace SignalRoute
                     peaks[i] = Math.Max(peaks[i], location.CountOf((RadioType)i));
         }
 
-        private static double DistanceMeters(Sample a, Sample b)
+        internal static double DistanceMeters(Sample a, Sample b)
         {
             const double radians = Math.PI / 180.0;
             double lat = Math.Sin((b.Latitude - a.Latitude) * radians / 2);

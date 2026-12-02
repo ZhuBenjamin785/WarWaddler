@@ -12,6 +12,16 @@ namespace SignalRoute
         public override int GetHashCode() { return unchecked(X * 397 ^ Y); }
     }
 
+    internal struct AtlasPosition
+    {
+        internal readonly double X, Y, Zoom;
+        internal AtlasPosition(double x, double y, double zoom) { X = x; Y = y; Zoom = zoom; }
+        internal bool Valid
+        {
+            get { return X >= 0 && X <= 1 && Y >= 0 && Y <= 1 && Zoom >= 0 && Zoom <= 19; }
+        }
+    }
+
     internal struct AtlasViewport
     {
         internal readonly double X, Y, Scale, Width, Height;

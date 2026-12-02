@@ -4,11 +4,11 @@ WarWaddler pairs a passive Wi-Fi and Bluetooth LE survey logger for the **M5Stac
 
 ## Download
 
-[Download WarWaddler 1.2.9](https://github.com/ZhuBenjamin785/WarWaddler/releases/tag/v1.2.9)
+[Download WarWaddler 1.2.10](https://github.com/ZhuBenjamin785/WarWaddler/releases/tag/v1.2.10)
 
 | Option | How to run |
 | --- | --- |
-| Windows installer | Run `WarWaddler-1.2.9-Setup.exe` for a per-user installation. |
+| Windows installer | Run `WarWaddler-1.2.10-Setup.exe` for a per-user installation. |
 | Portable ZIP | Extract the whole archive, then run `WarWaddler.exe`. |
 | Git checkout | Run [`app/WarWaddler.exe`](https://github.com/ZhuBenjamin785/WarWaddler/tree/main/app) from the cloned folder with its bundled `firmware` and `tools` directories. |
 

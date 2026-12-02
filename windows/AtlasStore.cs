@@ -64,7 +64,7 @@ namespace SignalRoute
         internal AtlasView(int level) { Level = level; }
     }
 
-    internal sealed class AtlasStore
+    internal sealed partial class AtlasStore
     {
         internal const int MinimumScans = 3;
         private readonly string database, archive;
@@ -91,7 +91,7 @@ namespace SignalRoute
                     "modified INTEGER NOT NULL,id TEXT NOT NULL);" +
                     "CREATE TABLE IF NOT EXISTS cells(scope TEXT NOT NULL,level INTEGER NOT NULL,y INTEGER NOT NULL,x INTEGER NOT NULL," +
                     String.Join(",", Columns.Split(',').Select(column => column + " INTEGER NOT NULL")) +
-                    ",PRIMARY KEY(scope,level,y,x)) WITHOUT ROWID;");
+                    ",PRIMARY KEY(scope,level,y,x)) WITHOUT ROWID;" + RouteSchema);
             }
         }
 
@@ -127,6 +127,7 @@ namespace SignalRoute
                         throw new InvalidDataException("Atlas requires a WarWaddler recording CSV.");
                     survey = Survey.Load(input, token);
                 }
+                var route = AtlasRoute.Read(survey, token);
                 long recorded = survey.StartUtc.HasValue ? Math.Max(0, survey.StartUtc.Value.ToUnixTimeSeconds()) : 0;
                 if (recorded > DateTimeOffset.UtcNow.AddDays(1).ToUnixTimeSeconds()) recorded = 0;
                 var verifiedTimes = new HashSet<uint>();
@@ -172,6 +173,7 @@ namespace SignalRoute
                             string original = ArchivePath(id);
                             if (!File.Exists(original)) File.Move(temporary, original);
                             Index(db, id, finest, token);
+                            SaveRoutes(db, id, route, token);
                             using (var insert = db.Prepare("INSERT INTO outings VALUES(?,?,?,?)"))
                             {
                                 insert.Set(1, id); insert.Set(2, info.Name); insert.Set(3, recorded);

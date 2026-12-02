@@ -35,6 +35,10 @@ namespace SignalRoute
         private static readonly Brush Blue = SurveyMap.Paint("#345E74"), Amber = SurveyMap.Paint("#86551A");
         private readonly SurveyMap map = new SurveyMap();
         private readonly ViewerSettings settings = ViewerSettings.Load();
+        private readonly Grid views = new Grid();
+        private FrameworkElement outingView;
+        private AtlasPanel atlas;
+        private bool individualStarted;
         private readonly ListBox networks = new ListBox();
         private readonly TextBox search = new TextBox();
         private readonly ComboBox radioPicker = new ComboBox();
@@ -75,7 +79,9 @@ namespace SignalRoute
             root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             root.RowDefinitions.Add(new RowDefinition());
             root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            Content = root;
+            outingView = root;
+            views.Children.Add(outingView);
+            Content = views;
 
             var header = new DockPanel { Margin = new Thickness(0, 0, 0, 17), LastChildFill = true };
             root.Children.Add(header);
@@ -85,9 +91,9 @@ namespace SignalRoute
             demoButton = ActionButton("Load demo", () => { LoadDemo(); });
             openButton = ActionButton("Open recording", OpenRecording, true);
             importButton = ActionButton("Import from Cardputer", ImportRecordings);
-            actions.Children.Add(ActionButton("WaddleBrain", () => new IntelligenceWindow { Owner = this, Icon = Icon }.ShowDialog()));
-            actions.Children.Add(ActionButton("Duck Profile", () => new DuckProfileWindow { Owner = this, Icon = Icon }.ShowDialog()));
-            actions.Children.Add(ActionButton("Flash firmware", () => new FlashWindow { Owner = this }.ShowDialog()));
+            actions.Children.Add(ActionButton("WaddleBrain", ShowBrain));
+            actions.Children.Add(ActionButton("Duck Profile", ShowDuck));
+            actions.Children.Add(ActionButton("Flash firmware", ShowFlash));
             actions.Children.Add(importButton);
             actions.Children.Add(demoButton);
             actions.Children.Add(openButton);
@@ -332,9 +338,14 @@ namespace SignalRoute
             var shortcut = (RoutedUICommand)((KeyBinding)InputBindings[0]).Command;
             CommandBindings.Add(new CommandBinding(shortcut, (sender, args) => OpenRecording(),
                                                    (sender, args) => args.CanExecute = openButton.IsEnabled));
-            Loaded += OpenLatestRecording;
-            Closed += (sender, args) =>
+            if (settings.StartInAtlas) OpenAtlas();
+            Loaded += (sender, args) =>
             {
+                if (!settings.StartInAtlas && !individualStarted) ShowIndividual();
+            };
+            Closing += (sender, args) =>
+            {
+                if (atlas != null) atlas.Shutdown();
                 settings.Basemap = streets.IsChecked == true;
                 settings.GpsOnly = gpsOnly.IsChecked == true;
                 settings.InterpolationSeconds = gpsGapMs / 1000;
@@ -342,9 +353,8 @@ namespace SignalRoute
             };
         }
 
-        private async void OpenLatestRecording(object sender, RoutedEventArgs args)
+        private async void OpenLatestRecording()
         {
-            Loaded -= OpenLatestRecording;
             SetRecordingBusy(true);
             fileStatus.Text = "Looking for saved recordings…";
             try
@@ -376,17 +386,47 @@ namespace SignalRoute
         private async void ImportRecordings()
         {
             var dialog = new ImportWindow { Owner = this };
-            if (dialog.ShowDialog() == true) await OpenRecordingFile(dialog.SelectedPath);
-        }
-
-        private string atlasCandidate;
-
-        private async void OpenAtlas()
-        {
-            var dialog = new AtlasWindow(atlasCandidate) { Owner = this, Icon = Icon };
             if (dialog.ShowDialog() == true)
-                await OpenRecordingFile(dialog.SelectedPath, dialog.SelectedOriginal.Name);
+            {
+                ShowIndividual(false);
+                await OpenRecordingFile(dialog.SelectedPath);
+            }
+            await Atlas().ScanSavedRecordings();
         }
+
+        private AtlasPanel Atlas()
+        {
+            if (atlas != null) return atlas;
+            atlas = new AtlasPanel(settings, InspectArchived, () => ShowIndividual(), ImportRecordings,
+                ShowBrain, ShowDuck, ShowFlash, () => AppIdentity.ShowAbout(this)) { Visibility = Visibility.Collapsed };
+            views.Children.Add(atlas);
+            return atlas;
+        }
+
+        private void OpenAtlas()
+        {
+            outingView.Visibility = Visibility.Collapsed;
+            Atlas().Visibility = Visibility.Visible;
+        }
+
+        private void ShowIndividual(bool openLatest = true)
+        {
+            if (atlas != null) atlas.Visibility = Visibility.Collapsed;
+            outingView.Visibility = Visibility.Visible;
+            if (individualStarted) return;
+            individualStarted = true;
+            if (openLatest) OpenLatestRecording();
+        }
+
+        private async void InspectArchived(string path, string name)
+        {
+            ShowIndividual(false);
+            await OpenRecordingFile(path, name);
+        }
+
+        private void ShowBrain() { new IntelligenceWindow { Owner = this, Icon = Icon }.ShowDialog(); }
+        private void ShowDuck() { new DuckProfileWindow { Owner = this, Icon = Icon }.ShowDialog(); }
+        private void ShowFlash() { new FlashWindow { Owner = this }.ShowDialog(); }
 
         private async Task OpenRecordingFile(string path, string archivedName = null)
         {
@@ -395,8 +435,8 @@ namespace SignalRoute
             try
             {
                 var data = await Task.Run(() => Survey.LoadFile(path));
-                if (archivedName == null) atlasCandidate = path;
                 await DisplayRecording(data, archivedName ?? Path.GetFileName(path), true);
+                if (archivedName == null) await Atlas().AddRecording(path);
             }
             catch (Exception ex)
             {

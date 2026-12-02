@@ -125,6 +125,10 @@ namespace SignalRoute
     {
         internal bool Basemap = true;
         internal bool GpsOnly;
+        internal bool StartInAtlas = true, AtlasBasemap = true, AtlasCells;
+        internal AtlasMode AtlasLayer;
+        internal AtlasPosition? AtlasViewport;
+        internal bool AtlasBluetooth;
         internal uint InterpolationSeconds = Survey.DefaultInterpolationSeconds;
         private static string FilePath { get { return Path.Combine(UserStorage.Root, "Settings.xml"); } }
 
@@ -136,6 +140,23 @@ namespace SignalRoute
             {
                 var root = XElement.Load(FilePath);
                 bool flag;
+                if (Boolean.TryParse((string)root.Attribute("startInAtlas"), out flag)) result.StartInAtlas = flag;
+                if (Boolean.TryParse((string)root.Attribute("atlasBasemap"), out flag)) result.AtlasBasemap = flag;
+                if (Boolean.TryParse((string)root.Attribute("atlasCells"), out flag)) result.AtlasCells = flag;
+                if (Boolean.TryParse((string)root.Attribute("atlasBluetooth"), out flag)) result.AtlasBluetooth = flag;
+                AtlasMode mode;
+                if (Enum.TryParse((string)root.Attribute("atlasLayer"), out mode) && Enum.IsDefined(typeof(AtlasMode), mode))
+                    result.AtlasLayer = mode;
+                var viewport = root.Element("atlasViewport");
+                double x, y, zoom;
+                if (viewport != null &&
+                    Double.TryParse((string)viewport.Attribute("x"), NumberStyles.Float, CultureInfo.InvariantCulture, out x) &&
+                    Double.TryParse((string)viewport.Attribute("y"), NumberStyles.Float, CultureInfo.InvariantCulture, out y) &&
+                    Double.TryParse((string)viewport.Attribute("zoom"), NumberStyles.Float, CultureInfo.InvariantCulture, out zoom))
+                {
+                    var position = new AtlasPosition(x, y, zoom);
+                    if (position.Valid) result.AtlasViewport = position;
+                }
                 uint seconds;
                 if (Boolean.TryParse((string)root.Attribute("basemap"), out flag)) result.Basemap = flag;
                 if (Boolean.TryParse((string)root.Attribute("gpsOnly"), out flag)) result.GpsOnly = flag;
@@ -158,7 +179,13 @@ namespace SignalRoute
             {
                 Directory.CreateDirectory(UserStorage.Root);
                 new XElement("viewer", new XAttribute("basemap", Basemap), new XAttribute("gpsOnly", GpsOnly),
-                    new XAttribute("gpsGapSeconds", InterpolationSeconds)).Save(temporary);
+                    new XAttribute("gpsGapSeconds", InterpolationSeconds),
+                    new XAttribute("startInAtlas", StartInAtlas), new XAttribute("atlasBasemap", AtlasBasemap),
+                    new XAttribute("atlasCells", AtlasCells), new XAttribute("atlasBluetooth", AtlasBluetooth),
+                    new XAttribute("atlasLayer", AtlasLayer), AtlasViewport.HasValue ?
+                        new XElement("atlasViewport", new XAttribute("x", AtlasViewport.Value.X),
+                            new XAttribute("y", AtlasViewport.Value.Y), new XAttribute("zoom", AtlasViewport.Value.Zoom)) : null)
+                    .Save(temporary);
                 if (File.Exists(path)) File.Replace(temporary, path, null);
                 else File.Move(temporary, path);
             }
