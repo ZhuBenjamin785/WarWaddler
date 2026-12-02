@@ -32,3 +32,8 @@ Diagnostics/
 *.sqlite*
 *.jsonl
 *.log
+
+# Personal Atlas database and archived recordings
+Atlas/
+Originals/
+*.part

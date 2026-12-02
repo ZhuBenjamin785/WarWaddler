@@ -24,6 +24,7 @@ ExperienceResult validateLearningExperience(const PerformanceEvaluation& evaluat
     if (evaluation.compositionId != rewardContract::compositionId) return ExperienceResult::IncompatibleComposition;
     if (evaluation.configurationId != rewardContract::configurationId) return ExperienceResult::IncompatibleConfiguration;
     if (!OperatingProfiles::valid(evaluation.profile)) return ExperienceResult::InvalidProfile;
+    if (evaluation.failure.contains(FailureType::IndexCapacity)) return ExperienceResult::Inconclusive;
 
     const auto& context = evaluation.context;
     const bool terminal = evaluation.outcome == EvaluationOutcome::TerminalFailure;

@@ -74,6 +74,7 @@ public:
     void observeAcceleration(uint32_t now, float x, float y, float z);
     void observeRadioScan(uint32_t now, RadioSource radio, const RadioScanStats& scan);
     void observeDiscoveries(uint32_t now, uint16_t count);
+    void limitUniqueCounts() { uniqueLimited = true; state.recentUnique.valid = false; }
     void observeGps(uint32_t now, GpsStatus status, uint32_t fixAgeMs);
     void observeBattery(uint32_t now, int percent, int millivolts);
     void observeHeap(uint32_t now, uint32_t freeBytes);
@@ -98,7 +99,7 @@ private:
     ImuSample accelerations[imuSamples]{};
     RadioBin radioBins[radioSeconds]{};
     const uint32_t fixMaximumAgeMs;
-    bool active = false, scanRunning = false, acquiringStillness = false;
+    bool active = false, scanRunning = false, acquiringStillness = false, uniqueLimited = false;
     uint8_t imuIndex = 0, imuUsed = 0;
     uint32_t sessionStart = 0, gpsAccountedAt = 0, gpsValidMs = 0, latestFixAt = 0;
     uint32_t stillSince = 0;

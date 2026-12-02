@@ -4,11 +4,11 @@ WarWaddler pairs a passive Wi-Fi and Bluetooth LE survey logger for the **M5Stac
 
 ## Download
 
-[Download WarWaddler 1.2.7](https://github.com/ZhuBenjamin785/WarWaddler/releases/tag/v1.2.7)
+[Download WarWaddler 1.2.8](https://github.com/ZhuBenjamin785/WarWaddler/releases/tag/v1.2.8)
 
 | Option | How to run |
 | --- | --- |
-| Windows installer | Run `WarWaddler-1.2.7-Setup.exe` for a per-user installation. |
+| Windows installer | Run `WarWaddler-1.2.8-Setup.exe` for a per-user installation. |
 | Portable ZIP | Extract the whole archive, then run `WarWaddler.exe`. |
 | Git checkout | Run [`app/WarWaddler.exe`](https://github.com/ZhuBenjamin785/WarWaddler/tree/main/app) from the cloned folder with its bundled `firmware` and `tools` directories. |
 
@@ -16,10 +16,10 @@ The Windows app supports Windows 11 and Windows 10 22H2 on x64. The installer, p
 
 ## WaddleBrain
 
-**WaddleBrain is WarWaddler’s on-device learning system.** It compares Economy, Balanced, and Performance in similar survey conditions. It learns from eligible runs, tracks the strength of the evidence, and weighs recent results alongside lifetime performance so it can adapt as conditions change.
+**WaddleBrain is WarWaddlerâ€™s on-device learning system.** It compares Economy, Balanced, and Performance in similar survey conditions. It learns from eligible runs, tracks the strength of the evidence, and weighs recent results alongside lifetime performance so it can adapt as conditions change.
 
 - **Manual** keeps profile choice with you. **Learning** builds evidence for the profile you choose.
-- **Shadow** shows what WaddleBrain would choose while you keep control. **Autonomous** can apply a supported choice within the device’s recording and profile-change safeguards.
+- **Shadow** shows what WaddleBrain would choose while you keep control. **Autonomous** can apply a supported choice within the deviceâ€™s recording and profile-change safeguards.
 - The **Windows Intelligence Center** shows how profiles performed, why decisions were made, and which recommendations became real changes. It also lets you compare and back up saved brains.
 
 The Cardputer starts in **Manual** each time it powers on. Press **L** to change modes or **I** to inspect WaddleBrain on the device. [WaddleBrain V2 guide](docs/waddlebrain-v2-user-guide.md)
@@ -28,9 +28,9 @@ The Cardputer starts in **Manual** each time it powers on. Press **L** to change
 
 **WaddleLife gives your duck a history of its own.** Name it, offer it a snack, and unlock milestones from real outings. Its profile remembers outings, GPS-measured distance, surveying time, and feeding history across restarts.
 
-**WaddleMood** brings that history to the original pixel-art duck. It responds to food, rest, time away, and events such as getting a GPS fix or finishing an outing. The duck’s history is stored separately from WaddleBrain’s learned profiles.
+**WaddleMood** brings that history to the original pixel-art duck. It responds to food, rest, time away, and events such as getting a GPS fix or finishing an outing. The duckâ€™s history is stored separately from WaddleBrainâ€™s learned profiles.
 
-Open **Esc → Duck profile** on the Cardputer to see the duck’s mood, history, and milestones. Export a `.wdl` snapshot to view that profile in the Windows app. [WaddleLife controls and release notes](docs/1.2.7-a-ducks-life.md)
+Open **Esc â†’ Duck profile** on the Cardputer to see the duckâ€™s mood, history, and milestones. Export a `.wdl` snapshot to view that profile in the Windows app. [WaddleLife controls and release notes](docs/1.2.7-a-ducks-life.md)
 
 ## First survey
 
@@ -41,7 +41,7 @@ Open **Esc → Duck profile** on the Cardputer to see the duck’s mood, history
 
 ## Survey map
 
-The Windows viewer offers signal-strength and detection-count overlays, GPS quality filters, and an optional OpenStreetMap basemap. Mapped positions represent the receiver’s measured or estimated position at the time of an observation.
+The Windows viewer offers signal-strength and detection-count overlays, GPS quality filters, and an optional OpenStreetMap basemap. Mapped positions represent the receiverâ€™s measured or estimated position at the time of an observation.
 
 ## Data and docs
 

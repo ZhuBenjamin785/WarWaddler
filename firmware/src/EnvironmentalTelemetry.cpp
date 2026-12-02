@@ -72,6 +72,7 @@ void EnvironmentalTelemetry::beginSession(uint32_t now) {
     state.wifi = {};
     state.ble = {};
     state.activity = {};
+    uniqueLimited = false;
     state.recentUnique = {};
     state.gpsCoveragePercent = {};
     state.averageScanCycleMs = {};
@@ -173,7 +174,7 @@ void EnvironmentalTelemetry::updateRadio(uint32_t now) {
     summarizeRadio(state.ble, now, measured & 2, bleCount, bleRssi);
     state.recentUnique.valid = state.activity.valid = false;
     if (measured) {
-        state.recentUnique.set(unique, now);
+        if (!uniqueLimited) state.recentUnique.set(unique, now);
         const auto total = wifiCount + bleCount;
         state.activity.set(total >= highActivity ? RadioActivity::High
             : total >= moderateActivity ? RadioActivity::Moderate : RadioActivity::Low, now);

@@ -143,7 +143,7 @@ bool scanSaved = false;
 bool roundMeasured = false;
 bool roundSaved = false;
 bool roundSawSignal = false;
-bool indexFull = false;
+bool indexLimited = false;
 SignalHistory::Place roundPlace;
 double longitudeScale = 1;
 
@@ -843,6 +843,8 @@ void startSession() {
     finishedElapsedMs = 0;
     lastScanEnd = sessionStart - profiles.configuration().scanRestMs;
     wifiTotal = bluetoothTotal = scans = 0;
+    signals.clear();
+    indexLimited = false;
     route.reset();
     lastRouteFlush = sessionStart;
     status = "Survey armed";
@@ -956,6 +958,15 @@ void noteDropped(uint32_t now, uint32_t count, waddleBrain::FailureType source) 
         performance.recordFailure(waddleBrain::observeFailure(source, now, count));
 }
 
+bool recordIndexQuality(SignalHistory::Verdict verdict, uint32_t now) {
+    if (verdict != SignalHistory::Unindexed || indexLimited) return true;
+    indexLimited = true;
+    telemetry.limitUniqueCounts();
+    performance.recordFailure(waddleBrain::observeFailure(waddleBrain::FailureType::IndexCapacity, now, 1));
+    static constexpr char annotation[] = "# signal_index=limited\n";
+    return writeObservation(annotation, sizeof(annotation) - 1, sizeof(annotation));
+}
+
 void saveDetections(unsigned logged, unsigned unique, uint32_t& total, uint32_t now) {
     if (!logged) return;
     if (!syncObservations()) {
@@ -1005,12 +1016,8 @@ void logWifi(int count, uint32_t now) {
         }
         roundSawSignal = true;
         const auto novelty = signals.observe(key, roundPlace, longitudeScale);
-        if (novelty == SignalHistory::Full) {
-            indexFull = true;
-            noteDropped(now, 1, waddleBrain::FailureType::IndexCapacity);
-        }
-        if (novelty == SignalHistory::Duplicate || novelty == SignalHistory::Full) continue;
-        if (!writeReading(scanPrefix, id, channelText, rssi, "wifi")) {
+        if (novelty == SignalHistory::Duplicate) continue;
+        if (!recordIndexQuality(novelty, now) || !writeReading(scanPrefix, id, channelText, rssi, "wifi")) {
             noteDropped(now, 1, waddleBrain::FailureType::None);
             performance.observeRecords(0, 0, logged);
             storageError();
@@ -1048,12 +1055,8 @@ void logBluetooth(uint32_t now) {
         }
         roundSawSignal = true;
         const auto novelty = signals.observe(key, roundPlace, longitudeScale);
-        if (novelty == SignalHistory::Full) {
-            indexFull = true;
-            noteDropped(now, 1, waddleBrain::FailureType::IndexCapacity);
-        }
-        if (novelty == SignalHistory::Duplicate || novelty == SignalHistory::Full) continue;
-        if (!writeReading(scanPrefix, id, "", result.rssi, "ble")) {
+        if (novelty == SignalHistory::Duplicate) continue;
+        if (!recordIndexQuality(novelty, now) || !writeReading(scanPrefix, id, "", result.rssi, "ble")) {
             noteDropped(now, 1, waddleBrain::FailureType::None);
             performance.observeRecords(0, 0, logged);
             storageError();
@@ -1073,7 +1076,7 @@ void finishRound(uint32_t now) {
         telemetry.endScanCycle(now);
         perception.finishRound(now);
         if (evaluationCycleRunning) performance.observeScanCycle(millis() - evaluationCycleStart);
-        if (indexFull) status = "Signal index full";
+        if (indexLimited) status = "Count limited. Logging";
         else if (roundSawSignal && !roundSaved) status = "Signals already seen";
         else if (roundMeasured && !roundSaved && !roundSawSignal) status = "No signals nearby";
     }
@@ -1146,7 +1149,7 @@ void serviceScan(uint32_t now) {
     }
     if (!recording || now - lastScanEnd < profiles.configuration().scanRestMs) return;
     discardScan = false;
-    roundMeasured = roundSaved = roundSawSignal = indexFull = false;
+    roundMeasured = roundSaved = roundSawSignal = false;
     perception.beginRound();
     beginRadioSample(now);
     if (radioReady && passiveWifi::startScan()) {
@@ -1554,7 +1557,7 @@ void draw() {
     drawDashboard({ now, wifiTotal, bluetoothTotal, scans, batteryPercent, satellites, bleReady, recording, fix, hadGpsFix && !fix,
                     receivedNmea && now - lastNmea <= fixMaxAgeMs, sdMounted, surveyClock::foodPoints(), surveyClock::foodProgress(),
                     logPath[0] ? logPath + 1 : "", usbRecordings::busy() ? "USB import" : status,
-                    duckName, movement.state().mode, duckMood.current(now), options });
+                    duckName, movement.state().mode, duckMood.current(now), options, indexLimited });
 }
 void drawScheduledDashboard(uint32_t previousFrameAt) {
     using namespace waddleBrain;

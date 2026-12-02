@@ -35,6 +35,7 @@ struct Dashboard {
     MovementMode movement;
     waddleLife::Mood mood;
     uint8_t cosmeticOptions;
+    bool indexLimited;
 };
 
 void beginDashboard();

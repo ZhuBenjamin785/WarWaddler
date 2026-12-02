@@ -50,7 +50,7 @@ namespace SignalRoute
         private readonly TextBlock fileStatus, mapStatus, details, listStatus, sampleValue, networkValue;
         private readonly TextBlock heatTitle, heatRange;
         private readonly Border heatLegend;
-        private readonly Button openButton, importButton, mapMissing, saveMapped, applyGap, removeUnlocated;
+        private readonly Button openButton, demoButton, importButton, mapMissing, saveMapped, applyGap, removeUnlocated;
         private Survey sourceSurvey, survey;
         private Network[] allNetworks = new Network[0], locatedNetworks = new Network[0];
         private uint gpsGapMs = Survey.DefaultInterpolationSeconds * 1000;
@@ -82,12 +82,14 @@ namespace SignalRoute
             var actions = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
             DockPanel.SetDock(actions, Dock.Right);
             header.Children.Add(actions);
+            demoButton = ActionButton("Load demo", () => { LoadDemo(); });
             openButton = ActionButton("Open recording", OpenRecording, true);
             importButton = ActionButton("Import from Cardputer", ImportRecordings);
             actions.Children.Add(ActionButton("WaddleBrain", () => new IntelligenceWindow { Owner = this, Icon = Icon }.ShowDialog()));
             actions.Children.Add(ActionButton("Duck Profile", () => new DuckProfileWindow { Owner = this, Icon = Icon }.ShowDialog()));
             actions.Children.Add(ActionButton("Flash firmware", () => new FlashWindow { Owner = this }.ShowDialog()));
             actions.Children.Add(importButton);
+            actions.Children.Add(demoButton);
             actions.Children.Add(openButton);
             var duckPlate = new Border
             {
@@ -394,6 +396,18 @@ namespace SignalRoute
             finally { SetRecordingBusy(false); }
         }
 
+        internal async void LoadDemo()
+        {
+            SetRecordingBusy(true);
+            try
+            {
+                using (var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("SignalRoute.Demo.csv"))
+                using (var reader = new StreamReader(stream))
+                    await DisplayRecording(Survey.Load(reader), "Demo recording", true);
+            }
+            finally { SetRecordingBusy(false); }
+        }
+
         private async Task DisplayRecording(Survey source, string name, bool fit)
         {
             uint gap = gpsGapMs;
@@ -445,7 +459,7 @@ namespace SignalRoute
 
         private void SetRecordingBusy(bool busy)
         {
-            openButton.IsEnabled = importButton.IsEnabled = !busy;
+            openButton.IsEnabled = demoButton.IsEnabled = importButton.IsEnabled = !busy;
             mapMissing.IsEnabled = saveMapped.IsEnabled = applyGap.IsEnabled = gpsGap.IsEnabled = !busy;
             removeUnlocated.IsEnabled = !busy && survey != null && survey.UnlocatedObservations > 0;
         }

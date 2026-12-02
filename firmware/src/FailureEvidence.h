@@ -41,6 +41,10 @@ struct FailureSummary {
     uint32_t types = 0;
     uint16_t count = 0;
     FailureSafety safety = FailureSafety::None;
+    bool contains(FailureType type) const {
+        const unsigned index = unsigned(type);
+        return index && index <= unsigned(FailureType::InternalQueue) && (types & (1u << (index - 1)));
+    }
     void record(const FailureObservation& observation, FailureSafety action = FailureSafety::None);
     void markSafety(FailureSafety action);
 };

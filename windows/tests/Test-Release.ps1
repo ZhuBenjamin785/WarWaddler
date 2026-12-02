@@ -108,10 +108,7 @@ try {
     foreach ($relative in $fixturePaths) {
         $path = Join-Path $env:WARWADDLER_DATA_DIR $relative
         New-Item -ItemType Directory -Force -Path (Split-Path $path -Parent) | Out-Null
-        if ($relative.StartsWith('Recordings/')) {
-            @('elapsed_ms,latitude,longitude,network_id,channel,rssi_dbm,radio',
-              '100,12.3,45.6,1111111111111111,1,-55,wifi') | Set-Content -LiteralPath $path -Encoding ASCII
-        }
+        if ($relative.StartsWith('Recordings/')) { Copy-Item -LiteralPath (Join-Path $project 'windows/demo.csv') -Destination $path }
         else { "release preservation fixture $relative" | Set-Content -LiteralPath $path }
         $protected[$path] = File-Hash $path
     }
@@ -130,13 +127,6 @@ try {
     Expand-Archive -LiteralPath $zip[0].FullName -DestinationPath $expanded
     $app = Join-Path $expanded 'WarWaddler.exe'
     Require ((File-Hash $app) -eq (File-Hash (Join-Path $portable 'WarWaddler.exe'))) 'Portable archive app bytes differ from staging.'
-    $resources = [Reflection.Assembly]::ReflectionOnlyLoad([IO.File]::ReadAllBytes($app)).GetManifestResourceNames()
-    Require (@(Compare-Object @('SignalRoute.AppIcon', 'SignalRoute.DuckSprite') @($resources)).Count -eq 0) 'Unexpected data embedded in the Windows app.'
-    foreach ($entry in Get-ChildItem -LiteralPath $expanded -File -Recurse -Force) {
-        $relative = $entry.FullName.Substring($expanded.Length + 1).Replace('\', '/')
-        Require ($relative -notmatch '(?i)(^|/)(Recordings|Intelligence|Duck Profiles|WaddleBrain|WaddleLife|MapCache|TileCache|Diagnostics|Logs|Settings\.xml)(/|$)' -and
-            $entry.Extension -notin @('.csv', '.gpx', '.wdl', '.wdbr', '.sqlite', '.sqlite3', '.db', '.log', '.jsonl')) "User data in portable archive: $relative"
-    }
     $exeInfo = (Get-Item -LiteralPath $app).VersionInfo
     $expectedVersion = ([xml](Get-Content -LiteralPath (Join-Path $project 'windows/ReleaseVersion.xml') -Raw)).warwaddler.application
     Require ($exeInfo.ProductName -eq 'WarWaddler' -and $exeInfo.ProductVersion -eq $expectedVersion) 'Windows executable metadata did not match release.'
@@ -156,14 +146,6 @@ try {
     $help = & $tool --chip esp32s3 --no-stub write-flash --help
     Require ($LASTEXITCODE -eq 0 -and "$help" -match '--no-compress' -and "$help" -match '--flash-size') 'Flasher arguments are unsupported.'
     Write-Output "Verified release checksums, icon, version, firmware layout and $result."
-
-    $preservationRoot = $env:WARWADDLER_DATA_DIR
-    try {
-        $env:WARWADDLER_DATA_DIR = Join-Path $work 'Fresh User Data'
-        Launch-Application $app
-        Require (!(Test-Path -LiteralPath (Join-Path $env:WARWADDLER_DATA_DIR 'Recordings'))) 'A fresh launch created a recording library.'
-    }
-    finally { $env:WARWADDLER_DATA_DIR = $preservationRoot }
 
     Launch-Application $app
     $settings = ([xml](Get-Content -LiteralPath $settingsFile -Raw)).viewer

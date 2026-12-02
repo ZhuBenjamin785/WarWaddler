@@ -1,9 +1,8 @@
 #pragma once
 
 #include <stdint.h>
-#include <stdlib.h>
+#include <stddef.h>
 #include <math.h>
-#include <new>
 
 class SignalHistory {
 public:
@@ -17,35 +16,41 @@ public:
         }
     };
 
-    enum Verdict { Duplicate, FirstSeen, Moved, Full };
-
-    ~SignalHistory() { clear(); }
+    enum Verdict { Duplicate, FirstSeen, Moved, Unindexed };
+    static constexpr size_t exactCapacity = 1024;
+    static constexpr size_t recentCapacity = 128;
 
     void clear() {
-        delete[] entries;
-        entries = nullptr;
-        capacity = occupied = 0;
+        for (auto& slot : slots) slot = 0;
+        for (auto& bits : recentUsed) bits = 0;
+        occupied = 0;
     }
 
     Verdict observe(uint64_t id, Place here, double longitudeScale) {
-        // Use a nonzero sentinel in the table. IDs are keyed 64-bit digests.
-        if (id == 0) id = 1;
-        if (capacity) {
-            Entry& entry = slot(entries, capacity, id);
-            if (entry.id) {
-                if (!moved(entry.place, here, longitudeScale)) return Duplicate;
-                entry.place = here;
-                return Moved;
-            }
+        const uint32_t hash = bucket(id);
+        size_t index = hash & (slotCount - 1);
+        while (slots[index]) {
+            Entry& entry = exact[slots[index] - 1];
+            if (entry.id == id)
+                return update(entry, here, longitudeScale) ? Moved : Duplicate;
+            index = (index + 1) & (slotCount - 1);
         }
-        if (!capacity && !grow()) return Full;
-        if ((occupied + 1) * 4 > capacity * 3) grow();
-        if (occupied >= capacity - 1) return Full;
-        Entry& entry = slot(entries, capacity, id);
-        entry.id = id;
-        entry.place = here;
-        ++occupied;
-        return FirstSeen;
+        if (occupied < exactCapacity) {
+            exact[occupied] = {id, here};
+            slots[index] = ++occupied;
+            return FirstSeen;
+        }
+        // The recent cache only decides whether to write another row, never whether
+        // a signal is new to the outing. A collision evicts an entry and can add rows.
+        const size_t recentIndex = (hash >> 11) & (recentCapacity - 1);
+        auto& bits = recentUsed[recentIndex / 32];
+        const uint32_t mask = uint32_t(1) << (recentIndex % 32);
+        Entry& entry = recent[recentIndex];
+        if ((bits & mask) && entry.id == id && !update(entry, here, longitudeScale))
+            return Duplicate;
+        bits |= mask;
+        entry = {id, here};
+        return Unindexed;
     }
 
     static bool moved(Place previous, Place current, double longitudeScale) {
@@ -61,26 +66,23 @@ public:
 
 private:
     struct Entry { uint64_t id; Place place; };
-    Entry* entries = nullptr;
-    size_t capacity = 0, occupied = 0;
+    static_assert(sizeof(Entry) == 16, "Signal history entry size changed");
+    static constexpr size_t slotCount = exactCapacity * 2;
+    Entry exact[exactCapacity]{}, recent[recentCapacity]{};
+    uint16_t slots[slotCount]{};
+    uint32_t recentUsed[recentCapacity / 32]{};
+    uint16_t occupied = 0;
 
-    static Entry& slot(Entry* table, size_t count, uint64_t id) {
-        size_t index = static_cast<size_t>(id ^ (id >> 32)) & (count - 1);
-        while (table[index].id && table[index].id != id) index = (index + 1) & (count - 1);
-        return table[index];
+    static uint32_t bucket(uint64_t id) {
+        uint32_t value = uint32_t(id ^ (id >> 32));
+        value = (value ^ (value >> 16)) * 0x7feb352du;
+        value = (value ^ (value >> 15)) * 0x846ca68bu;
+        return value ^ (value >> 16);
     }
 
-    bool grow() {
-        constexpr size_t limit = 4096;
-        if (capacity == limit) return false;
-        const size_t next = capacity ? capacity * 2 : 128;
-        auto* table = new (std::nothrow) Entry[next]();
-        if (!table) return false;
-        for (size_t i = 0; i < capacity; ++i)
-            if (entries[i].id) slot(table, next, entries[i].id) = entries[i];
-        delete[] entries;
-        entries = table;
-        capacity = next;
+    static bool update(Entry& entry, Place here, double longitudeScale) {
+        if (!moved(entry.place, here, longitudeScale)) return false;
+        entry.place = here;
         return true;
     }
 };

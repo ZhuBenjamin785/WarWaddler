@@ -11,6 +11,7 @@ $references = @(
     'System.Xaml.dll', 'System.Net.Http.dll', 'System.Xml.dll', 'System.Xml.Linq.dll', 'System.Windows.Forms.dll'
 ) | ForEach-Object { '/reference:' + (Join-Path $framework $_) }
 $files = Get-ChildItem -LiteralPath $PSScriptRoot -Filter '*.cs' | ForEach-Object FullName
+$demo = Join-Path $PSScriptRoot 'demo.csv'
 $icon = Join-Path $PSScriptRoot 'WarWaddler.ico'
 $root = Split-Path $PSScriptRoot -Parent
 $duck = Join-Path $root 'firmware\src\DuckSprite.inc'
@@ -30,7 +31,7 @@ using System.Reflection;
 [assembly: AssemblyInformationalVersion("$version")]
 "@ | Set-Content -LiteralPath $assemblyInfo -Encoding UTF8
     $manifest = Join-Path $PSScriptRoot 'WarWaddler.manifest'
-    & $compiler /nologo /target:winexe /platform:x64 /optimize+ /codepage:65001 "/out:$output" "/win32icon:$icon" "/win32manifest:$manifest" @references "/resource:$icon,SignalRoute.AppIcon" "/resource:$duck,SignalRoute.DuckSprite" @files $assemblyInfo
+    & $compiler /nologo /target:winexe /platform:x64 /optimize+ /codepage:65001 "/out:$output" "/win32icon:$icon" "/win32manifest:$manifest" @references "/resource:$icon,SignalRoute.AppIcon" "/resource:$demo,SignalRoute.Demo.csv" "/resource:$duck,SignalRoute.DuckSprite" @files $assemblyInfo
     if ($LASTEXITCODE -ne 0) { throw 'WarWaddler compilation failed.' }
 }
 finally { Remove-Item -LiteralPath $assemblyInfo -ErrorAction SilentlyContinue }

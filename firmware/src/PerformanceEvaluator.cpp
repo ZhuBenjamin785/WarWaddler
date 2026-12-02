@@ -38,6 +38,10 @@ ModeSummary summarize(const uint16_t* counts, uint8_t length) {
 }
 
 void evaluate(PerformanceEvaluation& output, const RewardConfig& config) {
+    if (output.failure.contains(waddleBrain::FailureType::IndexCapacity)) {
+        output.rejection = EvaluationRejection::IndexCapacity;
+        return;
+    }
     const auto& raw = output.raw;
     const auto duration = output.durationMs();
     const uint32_t presented = raw.recorded + raw.dropped + raw.unconfirmed;
@@ -135,6 +139,7 @@ void PerformanceEvaluator::beginSession(uint32_t now, OperatingProfile selected,
     radioBusy = hasObservedPoll = gpsStateObserved = false;
     for (auto& recent : recentOpportunity) recent = false;
     active = true;
+    indexingDegraded = false;
     open(now, selected);
 }
 
@@ -160,7 +165,7 @@ bool PerformanceEvaluation::attributedTerminal() const {
 
 bool PerformanceEvaluation::mayLearnTerminal() const {
     return attributedTerminal() && rewardVersion == rewardSchemaVersion && reward.valid && reward.value == 0 &&
-        !contributors && !raw.sdErrors && !raw.unconfirmed && !context.changes && context.stable();
+        !failure.contains(waddleBrain::FailureType::IndexCapacity) && !contributors && !raw.sdErrors && !raw.unconfirmed && !context.changes && context.stable();
 }
 
 void PerformanceEvaluator::open(uint32_t now, OperatingProfile selected) {
@@ -228,7 +233,9 @@ bool PerformanceEvaluator::cut(uint32_t now, EvaluationEnd reason, OperatingProf
 }
 
 void PerformanceEvaluator::recordFailure(const waddleBrain::FailureObservation& failure, waddleBrain::FailureSafety safety) {
-    if (active) incident.record(failure, safety);
+    if (!active) return;
+    if (failure.type == waddleBrain::FailureType::IndexCapacity) indexingDegraded = true;
+    incident.record(failure, safety);
 }
 
 void PerformanceEvaluator::observeGpsStatus(uint32_t now, waddleBrain::GpsEvidence state, uint32_t pollGapMs) {
@@ -415,6 +422,8 @@ void PerformanceEvaluator::publish(uint32_t now, EvaluationEnd reason) {
     result.configurationId = config.compatibilityId();
     result.raw = raw;
     result.failure = incident;
+    if (indexingDegraded && !result.failure.contains(waddleBrain::FailureType::IndexCapacity))
+        result.failure.record(waddleBrain::observeFailure(waddleBrain::FailureType::IndexCapacity, start));
     auto& output = result.context;
     output = perception;
     output.samples = context.count;
@@ -494,6 +503,7 @@ const char* evaluationRejectionName(EvaluationRejection status) {
         case EvaluationRejection::LoopGap: return "loop_gap";
         case EvaluationRejection::UnstableContext: return "unstable_context";
         case EvaluationRejection::TerminalFailure: return "terminal_failure";
+        case EvaluationRejection::IndexCapacity: return "index_capacity";
     }
     return "N/A";
 }

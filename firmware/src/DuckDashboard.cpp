@@ -57,14 +57,14 @@ void words(lgfx::LGFXBase& out, int x, int y, int shade, const char* text, int s
     out.print(text);
 }
 
-void countBox(lgfx::LGFXBase& out, int y, const char* label, bool available, uint64_t count, int shade) {
+void countBox(lgfx::LGFXBase& out, int y, const char* label, bool available, uint64_t count, int shade, bool lowerBound) {
     constexpr int x = 126;
     out.fillRoundRect(x, y, 109, 32, 4, color(out, Paper));
     out.drawRoundRect(x, y, 109, 32, 4, color(out, Line));
     out.fillRect(x + 1, y + 5, 2, 22, color(out, shade));
     words(out, x + 8, y + 4, shade, label);
     char value[16];
-    if (available) snprintf(value, sizeof(value), "%llu", static_cast<unsigned long long>(count));
+    if (available) snprintf(value, sizeof(value), "%s%llu", lowerBound ? ">=" : "", static_cast<unsigned long long>(count));
     else strcpy(value, "N/A");
     const int size = strlen(value) > 8 ? 1 : 2;
     words(out, x + 8, y + (size == 1 ? 19 : 15), Ink, value, size);
@@ -192,9 +192,9 @@ void compose(lgfx::LGFXBase& out, const Dashboard& state) {
     words(out, 6, 103, state.gpsFix ? Ink : Amber, sensors);
     words(out, 6, 113, Ink, state.status);
     words(out, 6, 124, Olive, state.recording ? "R  STOP & SAVE" : "R  START WADDLING");
-    countBox(out, 6, "WI-FI", true, state.wifi, Olive);
-    countBox(out, 44, "BLUETOOTH LE", state.bleReady, state.bluetooth, Blue);
-    countBox(out, 82, "UNIQUE SIGNALS", true, uint64_t(state.wifi) + state.bluetooth, Amber);
+    countBox(out, 6, "WI-FI", true, state.wifi, Olive, state.indexLimited);
+    countBox(out, 44, "BLUETOOTH LE", state.bleReady, state.bluetooth, Blue, state.indexLimited);
+    countBox(out, 82, "UNIQUE SIGNALS", true, uint64_t(state.wifi) + state.bluetooth, Amber, state.indexLimited);
     if (state.recording)
         words(out, 126, 115, state.movement == MovementMode::Unknown ? Amber : Olive, movementModeName(state.movement));
     else if (personality && (state.cosmeticOptions & waddleLife::messagesBit)) {

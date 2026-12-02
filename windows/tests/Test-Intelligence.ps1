@@ -13,7 +13,7 @@ try {
     $runner = Join-Path $work 'IntelligenceTests.exe'
     $files = Get-ChildItem -LiteralPath $windows -Filter '*.cs' | ForEach-Object FullName
     $sprite = Join-Path $root 'firmware\src\DuckSprite.inc'
-    & $compiler /nologo /optimize+ /codepage:65001 /target:exe /main:SignalRoute.IntelligenceTests "/out:$runner" @references "/resource:$sprite,SignalRoute.DuckSprite" @files (Join-Path $PSScriptRoot 'IntelligenceTests.cs')
+    & $compiler /nologo /optimize+ /codepage:65001 /target:exe /main:SignalRoute.IntelligenceTests "/out:$runner" @references "/resource:$sprite,SignalRoute.DuckSprite" @files (Join-Path $PSScriptRoot 'IntelligenceTests.cs') (Join-Path $PSScriptRoot 'CardputerImportTests.cs')
     if ($LASTEXITCODE -ne 0) { throw 'Stage 7 test compilation failed.' }
     & $runner $root $work
     if ($LASTEXITCODE -ne 0) { throw 'Stage 7 tests failed.' }

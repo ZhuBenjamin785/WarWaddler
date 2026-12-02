@@ -4,7 +4,7 @@
 #include "RewardContract.h"
 
 enum class EvaluationRejection : uint8_t {
-    None, PartialWindow, RecordingFailure, InsufficientRecords, MissingMeasurements, LoopGap, UnstableContext, TerminalFailure
+    None, PartialWindow, RecordingFailure, InsufficientRecords, MissingMeasurements, LoopGap, UnstableContext, TerminalFailure, IndexCapacity
 };
 
 constexpr uint8_t surveyRadioCount = 2;
@@ -147,7 +147,7 @@ private:
     EvaluationContext perception;
     waddleBrain::FailureSummary incident;
     waddleBrain::GpsEvidence gpsState = waddleBrain::GpsEvidence::NoReceiverData;
-    bool gpsStateObserved = false;
+    bool gpsStateObserved = false, indexingDegraded = false;
     uint32_t completed = 0, start = 0, contextAt = 0, pollAt = 0, gpsAt = 0;
     uint32_t published = 0, attempted = 0, sessionToken = 0;
     uint32_t fixAge = UINT32_MAX, nmeaAge = UINT32_MAX;

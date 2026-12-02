@@ -25,6 +25,8 @@ namespace SignalRoute
         private readonly CancellationToken cancellation;
         private readonly byte[] inbound = new byte[ChunkSize];
         private int offset, available;
+        private int responseTimeout;
+        private bool awaitingFrame, wakeupSent;
         private string phase = "connecting to the Cardputer";
 
         public static string RecordingsFolder
@@ -122,6 +124,11 @@ namespace SignalRoute
 
             phase = "reading the SD recording list";
             Command("LIST");
+            return ReadTransferReply(ReadRecordingList);
+        }
+
+        private List<KeyValuePair<string, long>> ReadRecordingList()
+        {
             var files = new List<KeyValuePair<string, long>>();
             var listed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             for (string line = Reply(); line != "END"; line = Reply())
@@ -142,7 +149,7 @@ namespace SignalRoute
         {
             phase = "opening " + name;
             Command("OPEN " + name);
-            long length = ReadLength("DATA ");
+            long length = ReadTransferReply(() => ReadLength("DATA "));
             if (length != expectedLength) throw new IOException("The recording changed on the SD card. Try importing again.");
             string staging = Path.Combine(folder, ".warwaddler-" + Guid.NewGuid().ToString("N") + ".part");
             try
@@ -159,12 +166,9 @@ namespace SignalRoute
                         {
                             phase = "reading " + name + " at byte " + (length - remaining).ToString(CultureInfo.InvariantCulture);
                             Command("NEXT");
-                            long size = ReadLength("CHUNK ");
-                            if (size <= 0 || size > Math.Min(chunk.Length, remaining))
-                                throw new InvalidDataException("The Cardputer sent an invalid data block.");
-                            ReadBytes(chunk, (int)size);
-                            destination.Write(chunk, 0, (int)size);
-                            hash.TransformBlock(chunk, 0, (int)size, null, 0);
+                            int size = ReadTransferReply(() => ReadChunk(chunk, remaining));
+                            destination.Write(chunk, 0, size);
+                            hash.TransformBlock(chunk, 0, size, null, 0);
                             remaining -= size;
                             long received = length - remaining;
                             if (received >= nextProgress)
@@ -175,7 +179,7 @@ namespace SignalRoute
                         }
                         phase = "verifying " + name;
                         Command("NEXT");
-                        string receipt = Reply();
+                        string receipt = ReadTransferReply(Reply);
                         hash.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
                         expectedHash = Hex(hash.Hash);
                         if (!receipt.StartsWith("SHA ", StringComparison.Ordinal) ||
@@ -316,39 +320,49 @@ namespace SignalRoute
             throw new InvalidDataException("The Cardputer sent an invalid transfer response.");
         }
 
-        private void ReadBytes(byte[] destination, int length)
+        private int ReadChunk(byte[] destination, long remaining)
         {
-            int originalTimeout = connection.CanTimeout ? connection.ReadTimeout : Timeout.Infinite;
-            int written = 0;
-            bool pinged = false;
+            long length = ReadLength("CHUNK ");
+            if (length <= 0 || length > Math.Min(destination.Length, remaining))
+                throw new InvalidDataException("The Cardputer sent an invalid data block.");
+            for (int written = 0; written < length;)
+            {
+                Fill();
+                int count = Math.Min((int)length - written, available - offset);
+                Buffer.BlockCopy(inbound, offset, destination, written, count);
+                offset += count;
+                written += count;
+            }
+            return (int)length;
+        }
+
+        private T ReadTransferReply<T>(Func<T> read)
+        {
+            responseTimeout = connection.CanTimeout ? connection.ReadTimeout : Timeout.Infinite;
+            awaitingFrame = true;
+            wakeupSent = false;
             try
             {
                 if (connection.CanTimeout) connection.ReadTimeout = ChunkStallTimeoutMs;
-                while (written < length)
-                {
-                    try { Fill(); }
-                    catch (CardputerLinkException error)
-                    {
-                        if (pinged || !(error.InnerException is TimeoutException)) throw;
-                        // A new reply can unstick data queued by the native USB CDC driver.
-                        if (connection.CanTimeout) connection.ReadTimeout = originalTimeout;
-                        Command("PING");
-                        pinged = true;
-                        continue;
-                    }
-                    int count = Math.Min(length - written, available - offset);
-                    Buffer.BlockCopy(inbound, offset, destination, written, count);
-                    offset += count;
-                    written += count;
-                }
-                if (pinged)
+                T result = read();
+                awaitingFrame = false;
+                if (wakeupSent)
                 {
                     string answer = ReadLine();
                     if (answer != "PONG" && answer != "ERR unknown import command")
                         throw new InvalidDataException("The USB recovery reply was out of sequence.");
                 }
+                return result;
             }
-            finally { if (connection.CanTimeout) connection.ReadTimeout = originalTimeout; }
+            catch (InvalidDataException error)
+            {
+                throw new CardputerLinkException("The transfer failed validation while " + phase + ".", error);
+            }
+            finally
+            {
+                awaitingFrame = false;
+                if (connection.CanTimeout) connection.ReadTimeout = responseTimeout;
+            }
         }
 
         private void Fill()
@@ -356,15 +370,28 @@ namespace SignalRoute
             cancellation.ThrowIfCancellationRequested();
             if (offset < available) return;
             offset = available = 0;
-            try { available = connection.Read(inbound, 0, inbound.Length); }
-            catch (TimeoutException error)
+            for (;;)
             {
-                throw new CardputerLinkException("No reply while " + phase + ".", error);
-            }
-            catch (Exception error)
-            {
-                if (!(error is IOException || error is InvalidOperationException)) throw;
-                throw new CardputerLinkException("USB connection lost while " + phase + ".", error);
+                try
+                {
+                    available = connection.Read(inbound, 0, inbound.Length);
+                    break;
+                }
+                catch (TimeoutException error)
+                {
+                    if (!awaitingFrame || wakeupSent)
+                        throw new CardputerLinkException("No reply while " + phase + ".", error);
+                    // Wake the device's USB transmit queue without advancing its read offset.
+                    // A stalled reply can begin in the header, the payload, or the final checksum.
+                    wakeupSent = true;
+                    if (connection.CanTimeout) connection.ReadTimeout = responseTimeout;
+                    Command("PING");
+                }
+                catch (Exception error)
+                {
+                    if (!(error is IOException || error is InvalidOperationException)) throw;
+                    throw new CardputerLinkException("USB connection lost while " + phase + ".", error);
+                }
             }
             if (available == 0) throw new CardputerLinkException("USB connection lost while " + phase + ".");
         }
